@@ -12,6 +12,10 @@
 //   /lmstudio load <id> [ctx]      — load a model (optional context length)
 //   /lmstudio unload <id|all>      — unload one loaded model, or all
 //
+// Auto-swap: selecting an lmstudio model via /model (or Ctrl+P) unloads every
+// other loaded model and loads the selected one at its models.json
+// contextWindow, so exactly one model is loaded at a time.
+//
 // Install: copy to ~/.pi/agent/extensions/lmstudio-console.ts
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -26,11 +30,12 @@ const LOAD_TIMEOUT_MS = 600_000; // a 27B loading from cold disk can take minute
 
 interface LmModel {
   id: string;
-  type: string; // "llm" | "vlm" | "embeddings"
+  type: string; // "llm" | "embedding"
   state: "loaded" | "not-loaded";
   quantization?: string;
   max_context_length?: number;
   loaded_context_length?: number;
+  instances: string[]; // loaded instance ids (what /unload needs)
 }
 
 function isDisabled(): boolean {
@@ -73,8 +78,23 @@ async function api<T>(method: "GET" | "POST", endpoint: string, body?: unknown, 
   return json as T;
 }
 
-const fetchModels = async (): Promise<LmModel[]> =>
-  (await api<{ data: LmModel[] }>("GET", "/api/v0/models")).data;
+// Uses the v1 listing: on LM Studio 0.4.x the old /api/v0/models reports
+// JIT-loaded (TTL) instances as "not-loaded", so swaps never unloaded them.
+async function fetchModels(): Promise<LmModel[]> {
+  const res = await api<{ models: any[] }>("GET", "/api/v1/models");
+  return res.models.map((m) => {
+    const inst: any[] = m.loaded_instances ?? [];
+    return {
+      id: m.key,
+      type: m.type,
+      state: inst.length > 0 ? "loaded" : "not-loaded",
+      quantization: m.quantization?.name,
+      max_context_length: m.max_context_length,
+      loaded_context_length: inst[0]?.config?.context_length,
+      instances: inst.map((i) => i.id),
+    };
+  });
+}
 
 const loadModel = (id: string, contextLength?: number) =>
   api<{ instance_id: string; load_time_seconds: number; status: string }>(
@@ -84,7 +104,13 @@ const loadModel = (id: string, contextLength?: number) =>
     LOAD_TIMEOUT_MS,
   );
 
-const unloadModel = (id: string) => api("POST", "/api/v1/models/unload", { instance_id: id });
+// Unloads every loaded instance of a model (a model can have several, e.g.
+// one JIT-loaded by a request plus one loaded explicitly).
+async function unloadModel(id: string): Promise<void> {
+  const m = (await fetchModels()).find((x) => x.id === id);
+  const instances = m && m.instances.length > 0 ? m.instances : [id];
+  for (const inst of instances) await api("POST", "/api/v1/models/unload", { instance_id: inst });
+}
 
 function fmtRow(m: LmModel): string {
   const dot = m.state === "loaded" ? "●" : "○";
@@ -96,9 +122,82 @@ function fmtRow(m: LmModel): string {
   return `${dot} ${m.id}${quant}${ctx}`;
 }
 
+// ── auto-swap on /model ────────────────────────────────────────────────────
+// When the user picks an lmstudio model via /model (or Ctrl+P cycling), make it
+// the ONLY loaded model on the server: unload everything else, then load it at
+// the contextWindow declared in models.json (clamped to the model's max).
+// Selections are debounced and superseded, so cycling quickly through several
+// models only loads the one you stop on. Also runs at session start/restore so
+// the startup model is enforced too (otherwise LM Studio JIT-loads it alongside).
+const SWAP_DEBOUNCE_MS = 800;
+let swapSeq = 0;
+
+function resolveServerId(wanted: string, models: LmModel[]): LmModel | undefined {
+  return (
+    models.find((m) => m.id === wanted) ??
+    // models.json ids may carry an "@quant" suffix the server doesn't use
+    models.find((m) => m.id === wanted.split("@")[0])
+  );
+}
+
+async function autoSwap(ctx: any, wantedId: string, contextWindow: number | undefined, seq: number) {
+  const stale = () => seq !== swapSeq;
+  await new Promise((r) => setTimeout(r, SWAP_DEBOUNCE_MS));
+  if (stale()) return;
+
+  const models = await fetchModels();
+  const target = resolveServerId(wantedId, models);
+  if (!target) {
+    ctx.ui.notify(`lmstudio: "${wantedId}" isn't downloaded on ${baseUrl()} — nothing swapped`, "warning");
+    return;
+  }
+  const loaded = models.filter((m) => m.state === "loaded" && !m.type.startsWith("embed"));
+  if (loaded.length === 1 && loaded[0].id === target.id) return; // already the only one
+
+  for (const m of loaded) {
+    if (m.id === target.id) continue;
+    if (stale()) return;
+    ctx.ui.setStatus("lmstudio", `unloading ${m.id}…`);
+    await unloadModel(m.id);
+  }
+  if (target.state === "loaded" || stale()) {
+    ctx.ui.setStatus("lmstudio", undefined);
+    return;
+  }
+
+  const max = target.max_context_length;
+  const ctxLen = contextWindow ? (max ? Math.min(contextWindow, max) : contextWindow) : undefined;
+  ctx.ui.setStatus("lmstudio", `loading ${target.id}…`);
+  ctx.ui.notify(`lmstudio: swapping to ${target.id}${ctxLen ? ` @ ${ctxLen} ctx` : ""} — may take a minute…`, "info");
+  const r = await loadModel(target.id, ctxLen);
+  ctx.ui.notify(`lmstudio: ${r.instance_id} loaded in ${r.load_time_seconds}s`, "info");
+}
+
 export default function (pi: ExtensionAPI) {
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("model_select", async (event: any, ctx) => {
     if (isDisabled()) return;
+    if (event.model?.provider !== "lmstudio") return;
+    const seq = ++swapSeq;
+    // fire-and-forget: don't block the /model UI while a big model loads
+    autoSwap(ctx, event.model.id, event.model.contextWindow, seq)
+      .catch((e: any) => {
+        const msg = e?.name === "TimeoutError" ? "request timed out" : (e?.message ?? String(e));
+        ctx.ui.notify(`lmstudio: auto-swap failed — ${msg} (server: ${baseUrl()})`, "error");
+      })
+      .finally(() => {
+        if (seq === swapSeq) ctx.ui.setStatus("lmstudio", undefined);
+      });
+  });
+
+  pi.on("session_start", async (_event, ctx: any) => {
+    if (isDisabled()) return;
+    const m = ctx.model;
+    if (m?.provider === "lmstudio") {
+      const seq = ++swapSeq;
+      autoSwap(ctx, m.id, m.contextWindow, seq)
+        .catch((e: any) => ctx.ui.notify(`lmstudio: auto-swap failed — ${e?.message ?? e}`, "error"))
+        .finally(() => { if (seq === swapSeq) ctx.ui.setStatus("lmstudio", undefined); });
+    }
     ctx.ui.notify(`lmstudio-console: active — /lmstudio → ${baseUrl()}`, "info");
   });
 
