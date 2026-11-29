@@ -241,25 +241,55 @@ The trigger is the bare `è` key (intercepted via a custom editor component — 
 
 Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for actions — the same API surface LM Studio's own UI uses, so per-model settings configured there still apply to anything the request doesn't specify. "Swap" unloads whatever is currently loaded before loading the target, since two big models rarely fit in VRAM together. Load requests allow up to 10 minutes (a cold 27B takes a while); the footer shows `loading <model>…` while it runs.
 
-### Session isolation (per-tab `.think/`)
+### Session isolation (per-session `.think/`)
 
 | Extension | What it does | Default |
 |---|---|---|
-| `session-manager.ts` | Auto-creates isolated `.think/` per Pi terminal instance via symlinks | on |
+| `session-manager.ts` | Gives every pi session its own `.think/` folder, so several Pi windows (or `/branch` branches) in the same project never overwrite each other's `_state.md` / `_plan.md` | on |
 
-Every time you open a new Pi terminal, `session-manager` creates a fresh directory under `.think-sessions/` and points the `.think/` symlink to it. The model always writes to `.think/` — same hardcoded path, zero tokens wasted on session management.
+Each pi session (keyed by pi's own session id) gets `.think-sessions/<session-id>/.think/`. The model keeps writing `.think/…` exactly as `AGENTS.md` says: a `tool_call` hook redirects those paths (read / write / edit / ls / find / grep paths and bash commands) to the session folder — zero tokens spent on session management. Codebase knowledge stays shared per project.
 
 ```
+.think/                                   ← real folder, SHARED per project
+  distill/  research/  code-research/  web-search/
 .think-sessions/
-  session-001/          ← first Pi tab's state
-  session-002/          ← second Pi tab's state
-  session-003/          ← third Pi tab's state
-.think/ → .think-sessions/session-003/   ← symlink to active session
+  3f2a9c1e-…/.think/    ← one pi window: _state.md, _plan.md, _purpose.md, step-NNN.md, _acceptance.sh…
+  8b41d07a-…/.think/    ← another pi window, fully independent
 ```
 
-If `.think/` already exists as a real directory (from before the extension), it gets migrated automatically into `session-001`.
+- No symlinks or junctions: works the same on Windows (no Developer Mode) and mac, with any number of windows open.
+- Opening an old session with pi's `/resume` or `pi -c` brings its `.think` folder back with it.
+- Sub-pi processes (`/plan`, `/research`, …) inherit the parent window's folder (`PI_THINK_DIR`).
+- The folder path ends in `.think/` on purpose, so guards matching `.think/_state.md` keep working whatever the extension load order.
+- An old `.think` symlink/junction from earlier versions is turned back into a real folder on first start (shared subfolders moved into it, nothing deleted).
 
-Commands: `/sessions` (list all), `/switch-session [session-id]` (switch to a previous session)
+Commands: `/sessions` (this session's folder + the recent ones)
+
+### Branches (`/branch`)
+
+| Extension | What it does | Default |
+|---|---|---|
+| `branch.ts` | `/branch` — fork this chat into an independent session you open in another terminal | on |
+
+`/branch` freezes a snapshot of the current conversation in `~/.pi/agent/branch-snapshots/` and prints (and copies to the clipboard) a ready-to-paste command:
+
+```
+cd "C:\path\to\project"; pi --fork "C:\Users\you\.pi\agent\branch-snapshots\2026-…_<id>.jsonl"
+```
+
+Like a git commit: every paste opens a **new** branch starting from that exact point, even if the original chat has moved on since. The original chat is never touched; branch from a branch as often as you like. Branches are normal pi sessions (listed in `/resume`), each with its own `.think` folder. The command works in PowerShell, Git Bash and zsh.
+
+### Command hints
+
+| Extension | What it does | Default |
+|---|---|---|
+| `hints.ts` | One fixed, dim line under the prompt box with the main commands | on |
+
+```
+ /branch fork this chat · /research deep web search · /ask deep code search · ctrl+c clear input
+```
+
+Set once per session (no timers, no LLM calls), shown between the prompt box and pi's footer (the voice-input `è` status stays below it). Entries of disabled or missing extensions are left out.
 
 ### Purpose anchor (anti-drift after compaction)
 
@@ -410,7 +440,7 @@ incremental-guard active (write: 100 lines/6000 chars, edit: 60 lines/3000 chars
 thinking-guard active (max 2000 chars / 60 lines of thinking per turn)
 context-monitor active — warn at 65%, force compact at 80% (window: XXXXX tokens)
 analysis-guard active (triggers on responses >1000 chars with no file write)
-session-manager: session-001 — .think/ ready
+session-manager: .think/ → .think-sessions/<session-id>/.think
 ```
 
 ### Per-machine settings (`~/.pi/piforge.json`)
@@ -576,7 +606,9 @@ piforge/
 │   ├── explore.ts                      ← /explore + explore_codebase tool (off by default)
 │   ├── distill-awareness.ts            ← session-start awareness (off by default)
 │   ├── purpose-anchor.ts              ← anti-drift: re-injects purpose after compaction
-│   ├── session-manager.ts             ← per-tab .think/ isolation via symlinks
+│   ├── session-manager.ts             ← per-session .think/ folder (.think-sessions/<id>/.think), path redirect
+│   ├── branch.ts                      ← /branch: fork this chat into another terminal (pi --fork of a snapshot)
+│   ├── hints.ts                       ← fixed command-hint line under the prompt box
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
 │   └── queue.ts                       ← /q "message" — post-completion task queue
 ├── knowledge/                          ← copy to your project's knowledge/ folder

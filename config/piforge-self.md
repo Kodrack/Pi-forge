@@ -3,6 +3,7 @@
 ## You are running PiForge extensions. Here's what you have:
 
 ### External brain: `.think/`
+Always write to `.think/…` — it is automatically this session's own folder (`.think-sessions/<id>/.think/` on disk), so other pi windows and branches never see or overwrite your files. `.think/distill`, `research`, `code-research` and `web-search` are shared by every session of the project.
 - `_state.md` — read FIRST every turn, update after every action
 - `_plan.md` — your implementation plan
 - `_purpose.md` — session goal (auto-captured from first prompt) + `## Important` user notes
@@ -28,7 +29,8 @@
 ### Commands you can use
 - `/distill [path]` — build codebase knowledge base
 - `/l1 /l2 /l3 "question"` — query distill levels
-- `/sessions` — list all .think/ sessions
+- `/sessions` — show this session's .think folder + recent sessions (go back to one with pi's `/resume`)
+- `/branch` — user command: prints a `pi --fork` command that opens this chat as an independent branch in another terminal. Branches have their own `.think` folder
 - `/forget <name>` — remove active knowledge
 - `/important "note"` — persistent note (saved to _purpose.md, survives compaction)
 - `/important -compact "note"` — same + force compaction after

@@ -43,6 +43,7 @@ const TOGGLEABLE = [
   { name: "project-jail",       description: "Blocks file mutations outside the project root (cwd) — write/edit/bash confined to the project" },
   { name: "lmstudio-console",   description: "/lmstudio — list/load/unload models on the LM Studio server (interactive console)" },
   { name: "branch",             description: "/branch — prints (and copies) a pi --fork command that opens this chat as an independent branch in another terminal" },
+  { name: "hints",              description: "Fixed dim line under the prompt box (above the voice è status) with the main PiForge commands (/branch, /research, /ask) and a 3-word description; local only" },
 ];
 
 // piforge.json is this machine's PiForge config: "disabled" plus other sections

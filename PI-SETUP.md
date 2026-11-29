@@ -25,7 +25,7 @@ Tested on macOS (zsh) with Node 24, npm 11, Pi 0.73.0.
 14. [Install knowledge-injector extension (inference-time context)](#14-install-knowledge-injector-extension-inference-time-context)
 15. [Install plan-clarify extension (clarifying questions)](#15-install-plan-clarify-extension-clarifying-questions)
 16. [Install piforge-manager extension (toggle system)](#16-install-piforge-manager-extension-toggle-system)
-17. [Install session-manager extension (per-tab .think/ isolation)](#17-install-session-manager-extension-per-tab-think-isolation)
+17. [Install session-manager extension (per-session .think/ isolation)](#17-install-session-manager-extension-per-session-think-isolation)
 18. [Install loop-guard extension (repetition loop detection)](#18-install-loop-guard-extension-repetition-loop-detection)
 19. [LM Studio inference settings](#19-lm-studio-inference-settings)
 20. [First run + verification](#20-first-run--verification)
@@ -137,11 +137,21 @@ All four work together. `incremental-guard` stops bad code writes. `thinking-gua
 - **Toggleable extensions:** `first-prompt`, `knowledge-injector`, `plan-clarify`
 
 #### `session-manager.ts`
-- **Scope:** `.think/` directory isolation per Pi terminal instance
-- **Hook:** `session_start` (creates new session, updates symlink)
-- **What it does:** each new Pi terminal gets its own `.think/` directory via symlinks under `.think-sessions/`. The model always writes to `.think/` — same hardcoded path, zero overhead. Supports `/switch-session` to switch between sessions and `/sessions` to list them.
-- **Commands:** `/sessions` (list all), `/switch-session` (list + pick), `/switch-session <id>` (switch directly)
-- **Migration:** if `.think/` exists as a real directory, it's moved to `.think-sessions/session-001/` automatically
+- **Scope:** `.think/` isolation per pi session (each window, each `/branch` branch)
+- **Hooks:** `session_start` (creates `.think-sessions/<pi-session-id>/.think/`, sets `PI_THINK_DIR` for sub-processes), `tool_call` (redirects `.think/…` paths in read/write/edit/ls/find/grep and bash commands to that folder)
+- **What it does:** the model always writes to `.think/` — same hardcoded path, zero overhead — but each session's files land in its own folder. `.think/{distill,research,code-research,web-search}` stay shared per project. No symlinks. Other extensions find the folder via `globalThis.__piforgeThinkDir(cwd, ctx)` (fallback `<cwd>/.think`). Switching session with pi's `/resume` / `pi -c` switches the folder too.
+- **Command:** `/sessions` (this session's folder + recent ones)
+- **Migration:** an old `.think` symlink/junction is turned back into a real folder; shared subfolders are moved into it, nothing deleted
+
+#### `branch.ts`
+- **Scope:** user command only — no LLM interception
+- **What it does:** `/branch` copies the current session file to `~/.pi/agent/branch-snapshots/` and prints + copies to clipboard `cd "<project>"; pi --fork "<snapshot>"`. Each paste opens a new independent session from that frozen point; the original is untouched.
+- **Command:** `/branch`
+
+#### `hints.ts`
+- **Scope:** UI only — no LLM interception, no timers
+- **Hook:** `session_start` (sets a `belowEditor` widget once)
+- **What it does:** one dim line under the prompt box: `/branch fork this chat · /research deep web search · /ask deep code search · ctrl+c clear input`. Entries of disabled/missing extensions are left out.
 
 #### `loop-guard.ts`
 - **Scope:** write/edit tool calls (content similarity) + ALL tool calls (malformed argument detection)
@@ -1020,9 +1030,9 @@ piforge: disabled → knowledge-injector, plan-clarify (use /piforge to manage)
 
 ---
 
-## 17. Install session-manager extension (per-tab `.think/` isolation)
+## 17. Install session-manager extension (per-session `.think/` isolation)
 
-Every new Pi terminal gets its own `.think/` directory automatically. The model always writes to `.think/` — same hardcoded path, zero overhead. A symlink swaps what `.think/` points to behind the scenes.
+Every pi session gets its own `.think/` folder automatically. The model always writes to `.think/` — same hardcoded path, zero overhead. A `tool_call` hook redirects those paths to the session's folder behind the scenes.
 
 **File: `~/.pi/agent/extensions/session-manager.ts`**
 
@@ -1033,31 +1043,31 @@ cp $(pwd)/extensions/session-manager.ts ~/.pi/agent/extensions/
 ### How it works
 
 On every `session_start`:
-1. Creates `.think-sessions/session-NNN/` (incrementing number)
-2. Points the `.think/` symlink to that directory
-3. The model writes to `.think/` as always — completely transparent
+1. Creates `.think-sessions/<pi-session-id>/.think/` (pi's own session id, so `/resume` and `pi -c` find it again)
+2. Sets `PI_THINK_DIR` so sub-pi processes (`/plan`, `/research`, …) use the same folder
+3. On every tool call, rewrites `.think/…` in read/write/edit/ls/find/grep paths and bash commands to that folder — the model never notices
 
 ```
+.think/                                   ← real folder, SHARED per project
+  distill/  research/  code-research/  web-search/
 .think-sessions/
-  sessions.json             ← index of all sessions
-  session-001/              ← first Pi tab
-    _state.md, _plan.md, step-001.md ...
-  session-002/              ← second Pi tab
-    _state.md, _plan.md, step-001.md ...
-.think/ → .think-sessions/session-002/   ← symlink to active session
+  3f2a9c1e-…/.think/        ← one pi window: _state.md, _plan.md, step-001.md ...
+  8b41d07a-…/.think/        ← another window or a /branch branch
 ```
 
-### First-time migration
+No symlinks or junctions, so it needs no Developer Mode on Windows and any number of windows can be open in the same project. The folder path ends in `.think/` on purpose: guards matching `.think/_state.md` keep working whatever the extension load order.
 
-If `.think/` already exists as a real directory (from before this extension was installed), it gets moved to `.think-sessions/session-001/` automatically. No data loss.
+### Migration
+
+If `.think` is a symlink/junction from an earlier version, it is turned back into a real folder on first start and the shared subfolders (`distill`, `research`, …) are moved into it. Old `session-NNN` folders are left in place. Sessions started before the change begin with an empty folder.
 
 ### Commands
 
 ```
-/sessions                   — list all sessions with task name + last-active date
-/switch-session                     — same list, with instructions to pick one
-/switch-session session-003         — switch .think/ symlink to that session, inject steer to read _state.md
+/sessions          — this session's .think folder + recent sessions with their task
 ```
+
+To go back to an older session, use pi's own `/resume` (or `pi -c`): its `.think` folder follows automatically.
 
 ### .gitignore
 
@@ -1226,9 +1236,8 @@ Three real-world prompts tested after full stack was operational:
 | `/piforge limits` | List every tunable limit with its active value and default |
 | `/piforge set <ext>.<key> <value>` | Override a limit on this machine (saved to `~/.pi/piforge.json`; `/reload` to apply) |
 | `/piforge reset <ext>.<key>\|<ext>\|all` | Remove override(s) — back to the shipped defaults |
-| `/sessions` | List all `.think/` sessions with task + last-active date |
-| `/switch-session` | List sessions and pick one to resume |
-| `/switch-session <id>` | Switch `.think/` to that session and inject steer to read `_state.md` |
+| `/sessions` | Show this session's `.think` folder + recent sessions with their task |
+| `/branch` | Print (and copy) `pi --fork <snapshot>` to open this chat as an independent branch in another terminal |
 | `/forget <name>` | Remove a knowledge file from active set (e.g., `/forget playwright-testing`) |
 | `/forget` | List currently active knowledge files |
 | `/guide` | Load PiForge self-documentation into context on demand |
@@ -1317,6 +1326,8 @@ On a fresh machine, in order:
 - [ ] `~/.pi/agent/extensions/plan-clarify.ts` created
 - [ ] `~/.pi/agent/extensions/piforge-manager.ts` created
 - [ ] `~/.pi/agent/extensions/session-manager.ts` created
+- [ ] `~/.pi/agent/extensions/branch.ts` created
+- [ ] `~/.pi/agent/extensions/hints.ts` created
 - [ ] `~/.pi/agent/extensions/loop-guard.ts` created
 - [ ] `~/.pi/agent/extensions/queue.ts` created
 - [ ] `~/.pi/piforge.json` created (`{ "disabled": ["plan-clarify", "explore", "distill-awareness", "loop-guard"] }`)
@@ -1356,7 +1367,9 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
         ├── knowledge-injector.ts       ← pi subprocess selects project-local knowledge files
         ├── plan-clarify.ts             ← asks clarifying questions after _plan.md (off by default)
         ├── piforge-manager.ts          ← /piforge toggle command
-        ├── session-manager.ts          ← per-tab .think/ isolation via symlinks
+        ├── session-manager.ts          ← per-session .think/ folder + path redirect
+        ├── branch.ts                   ← /branch: fork this chat into another terminal
+        ├── hints.ts                    ← fixed command-hint line under the prompt box
         ├── loop-guard.ts               ← repetition loop + malformed call detection (off by default)
         └── queue.ts                    ← /q post-completion task queue
 ```
