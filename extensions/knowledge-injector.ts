@@ -33,6 +33,12 @@ import * as crypto from "crypto";
 import { exec } from "child_process";
 import { promisify } from "util";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 // Pin the sub-Pi to the SAME provider/model as the main session.
 //
 // A sub-Pi subprocess otherwise resolves its own default model, and if that
@@ -54,6 +60,8 @@ function subPiModelFlags(): string {
 
 
 const execAsync = promisify(exec);
+// STDIN FOR SUB-PI CALLS: exec() RUNS THROUGH cmd.exe ON WINDOWS, WHICH HAS NO /dev/null (ITS NULL DEVICE IS NUL)
+const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 const SUB_PI_TIMEOUT = 60000; // 60s timeout for subprocess calls
 
 function hashContent(content: string): string {
@@ -75,7 +83,7 @@ function isEnabled(): boolean {
 }
 
 function thinkDir(): string {
-  return path.join(process.cwd(), ".think");
+  return sessionThinkDir(process.cwd());
 }
 
 function manifestPath(): string {
@@ -178,7 +186,7 @@ ${content}`;
 
   try {
     const { stdout } = await execAsync(
-      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < /dev/null`,
+      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < ${DEV_NULL}`,
       { timeout: SUB_PI_TIMEOUT }
     );
     const result = (stdout || "").trim();
@@ -330,7 +338,7 @@ Otherwise NO.`;
 
   try {
     const { stdout } = await execAsync(
-      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < /dev/null`,
+      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < ${DEV_NULL}`,
       { timeout: SUB_PI_TIMEOUT }
     );
     const reply = (stdout || "").trim().toUpperCase();

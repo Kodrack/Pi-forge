@@ -23,6 +23,12 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 // The PiForge workflow contract lives at ~/.pi/agent/AGENTS.md
 // (copied there by install.sh, symlinked to the repo by dev-link.sh).
 // A project-local AGENTS.md is optional, holds project-specific rules, and is
@@ -61,7 +67,7 @@ const COMPLETE_STATUS = /##\s*Status:\s*[^\n]*\b(complete|completed|done|finishe
 
 // .think/_state.md says the task is done — do not auto-continue past that.
 function stateSaysComplete(): boolean {
-  const state = readFileOrNull(path.join(process.cwd(), ".think", "_state.md"));
+  const state = readFileOrNull(path.join(sessionThinkDir(process.cwd()), "_state.md"));
   return state !== null && COMPLETE_STATUS.test(state);
 }
 

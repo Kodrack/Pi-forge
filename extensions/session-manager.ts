@@ -1,12 +1,31 @@
 // session-manager.ts
-// Isolates .think/ per Pi terminal instance via symlinks.
-// Each new Pi session gets its own directory under .think-sessions/.
-// The model always writes to .think/ — the symlink is transparent.
+// Gives every pi session its OWN .think/ folder, so two pi windows (or branches)
+// in the same project never overwrite each other's _state.md / _plan.md.
+//
+//   .think-sessions/<pi-session-id>/.think/   ← per session: _state, _plan, _purpose,
+//                                                step-NNN, _knowledge, _acceptance.sh…
+//   .think/distill, research, code-research,  ← shared per project (knowledge about
+//   web-search                                   the codebase, not about one chat)
+//
+// The model keeps writing ".think/…" exactly as AGENTS.md says. A tool_call hook
+// redirects those paths (read/write/edit/ls/find/grep paths and bash commands)
+// to the session folder. No symlinks or junctions are involved, so it works the
+// same on Windows (no Developer Mode needed) and on mac, with any number of
+// pi windows open at once.
+//
+// The folder path ENDS in ".think/" on purpose: guards that match ".think/_state.md"
+// keep matching whether they see the path before or after the redirect, so the
+// extension load order (directory listing order, not guaranteed) does not matter.
+//
+// Other extensions find the folder through globalThis.__piforgeThinkDir(cwd, ctx),
+// installed below at load time (before any session_start); without this extension
+// they fall back to the shared <cwd>/.think.
+//
+// A sub-pi spawned from this process inherits the folder through PI_THINK_DIR.
+// Switching pi sessions (/resume, /new, -c) switches the folder automatically.
 //
 // Commands:
-//   /resume          — list all sessions
-//   /resume <id>     — switch .think/ to that session and inject a steer
-//   /sessions        — list all sessions (alias)
+//   /sessions   — show this session's think folder and list the others
 //
 // Install: copy to ~/.pi/agent/extensions/session-manager.ts
 
@@ -15,212 +34,208 @@ import * as fs from "fs";
 import * as path from "path";
 
 const SESSIONS_DIR = ".think-sessions";
-const THINK_LINK = ".think";
-const INDEX_FILE = "sessions.json";
+const THINK = ".think";
+// SUBFOLDERS OF THE PROJECT'S .think/ THAT STAY SHARED BY EVERY SESSION
+const SHARED = ["distill", "research", "code-research", "web-search"];
 
-interface Session {
-  id: string;
-  created: string;
-  lastActive: string;
-  task: string;
+const IS_WIN = process.platform === "win32";
+const OWN_PID = String(process.pid);
+
+// SET BY A PARENT PI (DIFFERENT PID) → THIS PROCESS IS A SUB-PI AND USES THE PARENT'S FOLDER
+const INHERITED_DIR =
+  process.env.PI_THINK_DIR && process.env.PI_THINK_DIR_PID && process.env.PI_THINK_DIR_PID !== OWN_PID
+    ? process.env.PI_THINK_DIR
+    : null;
+
+let currentId: string | null = null;
+
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  if (INHERITED_DIR) return INHERITED_DIR;
+  let id: string | null = null;
+  try {
+    id = ctx?.sessionManager?.getSessionId?.() ?? null;
+  } catch {}
+  id = id ?? currentId;
+  if (!id) return path.join(cwd, THINK);
+  return path.join(cwd, SESSIONS_DIR, id, THINK);
 }
 
-interface SessionsIndex {
-  sessions: Session[];
-  active: string | null;
+// AVAILABLE TO EVERY OTHER EXTENSION FROM LOAD TIME
+(globalThis as any).__piforgeThinkDir = sessionThinkDir;
+
+function norm(p: string): string {
+  const r = path.resolve(p);
+  return IS_WIN ? r.toLowerCase() : r;
 }
 
-function sessionsDir(): string {
-  return path.resolve(process.cwd(), SESSIONS_DIR);
+function posix(p: string): string {
+  return p.split(path.sep).join("/");
 }
 
-function thinkLink(): string {
-  return path.resolve(process.cwd(), THINK_LINK);
+// ".think/x" (RELATIVE OR ABSOLUTE) → THE SESSION FOLDER; NULL WHEN NOT A PER-SESSION .think PATH
+function redirectPath(p: string, cwd: string, dir: string): string | null {
+  if (!p || typeof p !== "string") return null;
+  const raw = p.startsWith("@") ? p.slice(1) : p;
+  const abs = path.resolve(cwd, raw);
+  const root = path.join(cwd, THINK);
+  if (norm(abs) !== norm(root) && !norm(abs).startsWith(norm(root) + path.sep)) return null;
+  const rest = path.relative(root, abs);
+  if (SHARED.includes(rest.split(/[\\/]/)[0])) return null;
+  const target = path.join(dir, rest);
+  return path.isAbsolute(raw) ? target : posix(path.relative(cwd, target)) || ".";
 }
 
-function indexPath(): string {
-  return path.join(sessionsDir(), INDEX_FILE);
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function readIndex(): SessionsIndex {
-  const p = indexPath();
-  if (fs.existsSync(p)) {
-    try {
-      return JSON.parse(fs.readFileSync(p, "utf-8"));
-    } catch {
-      return { sessions: [], active: null };
-    }
+// REWRITE ".think" MENTIONS INSIDE A BASH COMMAND; "\.think" NOT FOLLOWED BY A NAME CHAR,
+// SO ".think-sessions/…" (ALREADY REDIRECTED) AND THE SHARED SUBFOLDERS ARE LEFT ALONE
+function redirectBash(cmd: string, cwd: string, dir: string): string {
+  const relDir = posix(path.relative(cwd, dir));
+  const tail = `\\.think(?![\\w.-])(?![\\\\/](?:${SHARED.join("|")})(?![\\w.-]))`;
+
+  // ABSOLUTE FORMS OF THE PROJECT ROOT: C:\x, C:/x, /c/x (GIT BASH)
+  const variants = new Set<string>([cwd, cwd.replace(/\\/g, "/")]);
+  const drive = cwd.match(/^([A-Za-z]):[\\/](.*)$/);
+  if (drive) variants.add(`/${drive[1].toLowerCase()}/${drive[2].replace(/\\/g, "/")}`);
+  let out = cmd;
+  for (const v of variants) {
+    out = out.replace(new RegExp(escapeRe(v) + "[\\\\/]" + tail, IS_WIN ? "gi" : "g"), `${v}/${relDir}`);
   }
-  return { sessions: [], active: null };
+
+  // RELATIVE: ".think" OR "./.think" AT A WORD START
+  return out.replace(new RegExp(`(^|[\\s"'=(<>|;&])(\\./)?${tail}`, "g"), `$1$2${relDir}`);
 }
 
-function writeIndex(index: SessionsIndex): void {
-  fs.writeFileSync(indexPath(), JSON.stringify(index, null, 2));
+function ensureGitignore(cwd: string): void {
+  const gitignorePath = path.join(cwd, ".gitignore");
+  const entries = [SESSIONS_DIR + "/", THINK + "/"];
+  let content = "";
+  try {
+    if (fs.existsSync(gitignorePath)) content = fs.readFileSync(gitignorePath, "utf-8");
+    const missing = entries.filter((e) => !content.includes(e));
+    if (missing.length > 0) {
+      const sep = content.endsWith("\n") || content === "" ? "" : "\n";
+      fs.appendFileSync(gitignorePath, sep + missing.join("\n") + "\n");
+    }
+  } catch {}
 }
 
-function nextId(index: SessionsIndex): string {
-  const nums = index.sessions
-    .map((s) => parseInt(s.id.replace("session-", ""), 10))
-    .filter((n) => !isNaN(n));
-  const next = nums.length > 0 ? Math.max(...nums) + 1 : 1;
-  return `session-${String(next).padStart(3, "0")}`;
+// OLDER VERSIONS MADE .think A SYMLINK/JUNCTION TO .think-sessions/session-NNN. TURN IT
+// BACK INTO A REAL FOLDER AND MOVE THE SHARED SUBFOLDERS INTO IT. THE OLD session-NNN
+// FOLDERS ARE LEFT WHERE THEY ARE (NOTHING IS DELETED).
+function migrateLegacyLink(cwd: string): string | null {
+  const link = path.join(cwd, THINK);
+  try {
+    if (!fs.lstatSync(link).isSymbolicLink()) return null;
+  } catch {
+    return null;
+  }
+  const target = path.resolve(cwd, fs.readlinkSync(link));
+  fs.unlinkSync(link);
+  fs.mkdirSync(link, { recursive: true });
+  for (const sub of SHARED) {
+    const src = path.join(target, sub);
+    const dest = path.join(link, sub);
+    try {
+      if (fs.existsSync(src) && !fs.existsSync(dest)) fs.renameSync(src, dest);
+    } catch {}
+  }
+  return target;
 }
 
 function taskFromState(dir: string): string {
-  const p = path.join(dir, "_state.md");
-  if (!fs.existsSync(p)) return "(no state yet)";
   try {
-    const content = fs.readFileSync(p, "utf-8");
-    const match = content.match(/##\s*Task:\s*(.+)/);
-    return match ? match[1].trim() : "(no task defined)";
+    const m = fs.readFileSync(path.join(dir, "_state.md"), "utf-8").match(/##\s*Task:\s*(.+)/);
+    return m ? m[1].trim() : "(no task defined)";
   } catch {
-    return "(unreadable)";
+    return "(no state yet)";
   }
 }
 
-function ensureGitignore(): void {
-  const gitignorePath = path.resolve(process.cwd(), ".gitignore");
-  const entries = [SESSIONS_DIR + "/", THINK_LINK + "/"];
-
-  let content = "";
-  if (fs.existsSync(gitignorePath)) {
-    content = fs.readFileSync(gitignorePath, "utf-8");
-  }
-
-  const missing = entries.filter((e) => !content.includes(e));
-  if (missing.length > 0) {
-    const append = (content.endsWith("\n") || content === "" ? "" : "\n") + missing.join("\n") + "\n";
-    fs.appendFileSync(gitignorePath, append);
-  }
-}
-
-function migrateRealDir(index: SessionsIndex): void {
-  const link = thinkLink();
-  if (!fs.existsSync(link)) return;
-
-  const stat = fs.lstatSync(link);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) return;
-
-  // .think/ is a real directory — migrate it to a session
-  const id = nextId(index);
-  const dest = path.join(sessionsDir(), id);
-  fs.renameSync(link, dest);
-  index.sessions.push({
-    id,
-    created: new Date().toISOString(),
-    lastActive: new Date().toISOString(),
-    task: taskFromState(dest),
-  });
-}
-
-function activate(index: SessionsIndex, id: string): void {
-  const link = thinkLink();
-  const target = path.join(sessionsDir(), id);
-
-  // Remove existing symlink
-  if (fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink()) {
-    fs.unlinkSync(link);
-  }
-
-  // Create relative symlink so the project is portable
-  const rel = path.relative(process.cwd(), target);
-  fs.symlinkSync(rel, link);
-
-  index.active = id;
-  const session = index.sessions.find((s) => s.id === id);
-  if (session) session.lastActive = new Date().toISOString();
-  writeIndex(index);
-}
-
-function formatSessionList(index: SessionsIndex): string {
-  if (index.sessions.length === 0) return "No sessions.";
-  return index.sessions
-    .map((s) => {
-      const marker = s.id === index.active ? " ← active" : "";
-      const date = s.lastActive.slice(0, 16).replace("T", " ");
-      return `  ${s.id}  |  ${s.task}  |  ${date}${marker}`;
-    })
-    .join("\n");
-}
-
-// ---------- EXTENSION ----------
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event: any, ctx: any) => {
-    fs.mkdirSync(sessionsDir(), { recursive: true });
-    ensureGitignore();
+    const cwd = ctx.cwd || process.cwd();
+    try {
+      currentId = ctx.sessionManager.getSessionId();
+    } catch {}
 
-    const index = readIndex();
+    try {
+      const old = migrateLegacyLink(cwd);
+      if (old) ctx.ui.notify(`session-manager: .think is a real folder again (old link pointed to ${path.relative(cwd, old)})`, "info");
+    } catch (err: any) {
+      ctx.ui.notify(`session-manager: could not convert the old .think link — ${String(err)}`, "warning");
+    }
 
-    // If .think/ is a real directory from before this extension, migrate it
-    migrateRealDir(index);
+    const dir = sessionThinkDir(cwd, ctx);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(path.join(cwd, THINK), { recursive: true });
+    } catch {}
+    ensureGitignore(cwd);
 
-    // Create new session
-    const id = nextId(index);
-    const dir = path.join(sessionsDir(), id);
-    fs.mkdirSync(dir, { recursive: true });
-    index.sessions.push({
-      id,
-      created: new Date().toISOString(),
-      lastActive: new Date().toISOString(),
-      task: "(new session)",
-    });
+    // CHILD PROCESSES (SUB-PI, BASH) SEE THIS SESSION'S FOLDER
+    if (!INHERITED_DIR) {
+      process.env.PI_THINK_DIR = dir;
+      process.env.PI_THINK_DIR_PID = OWN_PID;
+    }
 
-    activate(index, id);
-
-    ctx.ui.notify(`session-manager: ${id} — .think/ ready`, "info");
+    ctx.ui.notify(
+      `session-manager: .think/ → ${posix(path.relative(cwd, dir))}${INHERITED_DIR ? " (inherited from parent pi)" : ""}`,
+      "info"
+    );
   });
 
-  // /switch-session [session-id] — list or switch sessions
-  pi.registerCommand("switch-session", {
-    description: "Switch to a previous session. Usage: /switch-session or /switch-session session-001",
-    handler: async (args: string, ctx: any) => {
-      const index = readIndex();
+  pi.on("tool_call", async (event: any, ctx: any) => {
+    const cwd = ctx.cwd || process.cwd();
+    const dir = sessionThinkDir(cwd, ctx);
+    if (norm(dir) === norm(path.join(cwd, THINK))) return;
 
-      // Refresh tasks from _state.md
-      for (const s of index.sessions) {
-        s.task = taskFromState(path.join(sessionsDir(), s.id));
-      }
-      writeIndex(index);
+    const toolName = event.toolName ?? "";
+    const input = (event.input ?? {}) as Record<string, any>;
 
-      const target = args?.trim();
-      if (!target) {
-        ctx.ui.notify(
-          `Sessions:\n${formatSessionList(index)}\n\nUse /resume <id> to switch.`,
-          "info"
-        );
-        return;
-      }
-
-      const session = index.sessions.find((s) => s.id === target);
-      if (!session) {
-        ctx.ui.notify(`Session "${target}" not found.`, "error");
-        return;
-      }
-
-      activate(index, target);
-      ctx.ui.notify(`Resumed ${target}: ${session.task}`, "info");
-
-      await pi.sendMessage(
-        {
-          customType: "session_resume",
-          content: `[session-manager] Resumed session ${target}. Read .think/_state.md now and continue from where you left off.`,
-          display: { label: "session-manager", content: `Resumed ${target}` },
-        },
-        { deliverAs: "steer" }
-      );
-    },
+    if (toolName === "bash") {
+      if (typeof input.command === "string") input.command = redirectBash(input.command, cwd, dir);
+      return;
+    }
+    if (!["read", "write", "edit", "ls", "find", "grep"].includes(toolName)) return;
+    for (const key of ["path", "file_path"]) {
+      const to = redirectPath(input[key], cwd, dir);
+      if (to !== null) input[key] = to;
+    }
   });
 
-  // /sessions — list only
   pi.registerCommand("sessions", {
-    description: "List all .think/ sessions",
+    description: "Show this session's .think folder and list the other sessions' folders",
     handler: async (_args: string, ctx: any) => {
-      const index = readIndex();
-      for (const s of index.sessions) {
-        s.task = taskFromState(path.join(sessionsDir(), s.id));
-      }
-      writeIndex(index);
-      ctx.ui.notify(`Sessions:\n${formatSessionList(index)}`, "info");
+      const cwd = ctx.cwd || process.cwd();
+      const mine = sessionThinkDir(cwd, ctx);
+      const root = path.join(cwd, SESSIONS_DIR);
+      let rows: { id: string; mtime: number; task: string }[] = [];
+      try {
+        rows = fs
+          .readdirSync(root, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && fs.existsSync(path.join(root, e.name, THINK)))
+          .map((e) => {
+            const d = path.join(root, e.name, THINK);
+            return { id: e.name, mtime: fs.statSync(d).mtimeMs, task: taskFromState(d) };
+          })
+          .sort((a, b) => b.mtime - a.mtime)
+          .slice(0, 20);
+      } catch {}
+      const list = rows
+        .map((r) => {
+          const mark = norm(path.join(root, r.id, THINK)) === norm(mine) ? "  ← this session" : "";
+          return `  ${r.id.slice(0, 8)}  ${new Date(r.mtime).toISOString().slice(0, 16).replace("T", " ")}  ${r.task}${mark}`;
+        })
+        .join("\n");
+      ctx.ui.notify(
+        `This session's .think/ → ${posix(path.relative(cwd, mine))}\n` +
+          `Shared: .think/{${SHARED.join(",")}}\n\n` +
+          `Recent sessions (open one with pi's /resume — its .think follows):\n${list || "  (none)"}`,
+        "info"
+      );
     },
   });
 }

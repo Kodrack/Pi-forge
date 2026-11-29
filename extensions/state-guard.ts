@@ -17,6 +17,12 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
 
 // How many turns without a _state.md write before we inject a reminder
@@ -50,13 +56,14 @@ function expandTilde(filePath: string): string {
   return filePath;
 }
 
-function isThinkAtRoot(filePath: string, cwd: string): boolean {
+function isThinkAtRoot(filePath: string, cwd: string, ctx?: any): boolean {
   // Expand tilde and normalize paths
   const normalizedPath = path.resolve(expandTilde(filePath));
   const normalizedCwd = path.resolve(expandTilde(cwd));
-  const rootThink = path.join(normalizedCwd, ".think");
-  // Check if path starts with the root .think directory
-  return normalizedPath.startsWith(rootThink + path.sep) || normalizedPath === rootThink;
+  // THE PROJECT'S .think (AS THE MODEL WRITES IT) OR THIS SESSION'S FOLDER (AFTER
+  // session-manager's REDIRECT, WHICH MAY RUN BEFORE OR AFTER THIS GUARD)
+  const roots = [path.join(normalizedCwd, ".think"), path.resolve(normalizedCwd, sessionThinkDir(cwd, ctx))];
+  return roots.some((root) => normalizedPath.startsWith(root + path.sep) || normalizedPath === root);
 }
 
 function isStatePath(filePath: string): boolean {
@@ -79,7 +86,7 @@ function isBrainFile(filePath: string): boolean {
 // counterproductive — there's nothing left to track. Lets the model rest.
 function taskMarkedComplete(cwd: string): boolean {
   try {
-    const content = fs.readFileSync(path.join(cwd, ".think", "_state.md"), "utf-8");
+    const content = fs.readFileSync(path.join(sessionThinkDir(cwd), "_state.md"), "utf-8");
     const m = content.match(/##\s*Status:\s*([^\n]+)/i);
     return !!m && /\b(complete|completed|done|finished)\b/i.test(m[1]);
   } catch {
@@ -99,7 +106,7 @@ function taskMarkedComplete(cwd: string): boolean {
 // knowledge files are deliberately left alone — they hold user-authored notes
 // (/important) and accumulated history that outlive a single task.
 function resetForNewTask(cwd: string, prompt: string): string[] {
-  const thinkDir = path.join(cwd, ".think");
+  const thinkDir = sessionThinkDir(cwd);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+$/, "");
   const moved: string[] = [];
 
@@ -202,7 +209,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (_event: any, ctx: any) => {
-    const stateFile = path.join(ctx.cwd, ".think", "_state.md");
+    const stateFile = path.join(sessionThinkDir(ctx.cwd, ctx), "_state.md");
     stateFileExists = fs.existsSync(stateFile);
 
     if (stateFileExists) {
@@ -232,10 +239,14 @@ export default function (pi: ExtensionAPI) {
       (toolName === "write" || toolName === "edit" || toolName === "read") &&
       filePath &&
       isBrainFile(filePath) &&
-      !isThinkAtRoot(filePath, ctx.cwd)
+      !isThinkAtRoot(filePath, ctx.cwd, ctx)
     ) {
       const base = filePath.split(/[\\/]/).pop() || "_state.md";
-      const corrected = `.think/${base}`;
+      // STRAIGHT TO THIS SESSION'S FOLDER: session-manager's REDIRECT MAY ALREADY HAVE RUN
+      const corrected = path
+        .relative(ctx.cwd, path.join(sessionThinkDir(ctx.cwd, ctx), base))
+        .split(path.sep)
+        .join("/");
       if (input.path !== undefined) input.path = corrected;
       if (input.file_path !== undefined) input.file_path = corrected;
       filePath = corrected; // keep downstream tracking in sync
@@ -261,14 +272,14 @@ export default function (pi: ExtensionAPI) {
 
     // Allow .think/ reads/writes ONLY if at root level
     if (isThinkPath(filePath)) {
-      if (!isThinkAtRoot(filePath, ctx.cwd)) {
+      if (!isThinkAtRoot(filePath, ctx.cwd, ctx)) {
         return {
           block: true,
           reason:
             `BLOCKED: .think/ must be at project root, not inside subfolders. ` +
             `You tried to access: ${filePath}\n` +
             `Use: ${path.join(ctx.cwd, ".think")}/ instead.\n` +
-            `The .think/ directory at root is symlinked to your session folder.`,
+            `The .think/ directory at root is redirected to your session's own folder.`,
         };
       }
       return; // at root, allow it
@@ -377,7 +388,7 @@ Then continue with your work.`,
   pi.registerCommand("state-guard", {
     description: "Show state-guard status",
     handler: async (_args: any, ctx: any) => {
-      const stateFile = path.join(ctx.cwd, ".think", "_state.md");
+      const stateFile = path.join(sessionThinkDir(ctx.cwd, ctx), "_state.md");
       const exists = fs.existsSync(stateFile);
       ctx.ui.notify(
         `state-guard: _state.md ${exists ? "exists" : "MISSING"} | ` +

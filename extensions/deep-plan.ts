@@ -44,6 +44,12 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 // Pin the sub-Pi to the SAME provider/model as the main session.
 //
 // A sub-Pi subprocess otherwise resolves its own default model, and if that
@@ -65,6 +71,8 @@ function subPiModelFlags(): string {
 
 
 const execAsync = promisify(exec);
+// STDIN FOR SUB-PI CALLS: exec() RUNS THROUGH cmd.exe ON WINDOWS, WHICH HAS NO /dev/null (ITS NULL DEVICE IS NUL)
+const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 const CONFIG_PATH = path.join(os.homedir(), ".pi", "piforge.json");
 
 // ---------- TUNABLES ----------
@@ -104,12 +112,13 @@ function isEnabled(): boolean {
   }
 }
 
-function thinkDir(cwd: string): string {
-  return path.join(cwd, ".think");
+function thinkDir(cwd: string, ctx?: any): string {
+  return sessionThinkDir(cwd, ctx);
 }
 
-function planFile(cwd: string): string {
-  return path.join(cwd, PLAN_PATH);
+// PLAN_PATH IS WHAT THE MODEL SEES; ON DISK IT IS IN THIS SESSION'S .think FOLDER
+function planFile(cwd: string, ctx?: any): string {
+  return path.join(thinkDir(cwd, ctx), "_plan.md");
 }
 
 function ensureDir(dir: string): void {
@@ -128,9 +137,9 @@ function parseSteps(planText: string): Step[] {
   return steps;
 }
 
-function readPlanSteps(cwd: string): Step[] {
+function readPlanSteps(cwd: string, ctx?: any): Step[] {
   try {
-    return parseSteps(fs.readFileSync(planFile(cwd), "utf-8"));
+    return parseSteps(fs.readFileSync(planFile(cwd, ctx), "utf-8"));
   } catch {
     return [];
   }
@@ -230,7 +239,7 @@ export default function (pi: ExtensionAPI) {
   let gaveUp = false;
 
   pi.on("session_start", async (_event: any, ctx: any) => {
-    const steps = readPlanSteps(ctx.cwd || process.cwd());
+    const steps = readPlanSteps(ctx.cwd || process.cwd(), ctx);
     if (steps.length > 0) {
       const open = steps.filter((s) => !s.done).length;
       ctx.ui.notify(
@@ -281,7 +290,7 @@ export default function (pi: ExtensionAPI) {
         `pi --no-session --no-extensions ` +
         (withSearch ? `-e "${webSearch}" ` : "") +
         `--tools ${tools} --no-context-files --no-skills ` +
-        `${subPiModelFlags()} --thinking ${PLANNER_THINKING} -p "@${promptFile}" < /dev/null`;
+        `${subPiModelFlags()} --thinking ${PLANNER_THINKING} -p "@${promptFile}" < ${DEV_NULL}`;
 
       ctx.ui.notify(
         `deep-plan: researching in an isolated sub-Pi (read-only, ${withSearch ? "web search on" : "NO web search — web-search.ts not found"}). ` +
@@ -356,7 +365,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("plan-status", {
     description: "Show progress against .think/_plan.md",
     handler: async (_args: any, ctx: any) => {
-      const steps = readPlanSteps(ctx.cwd || process.cwd());
+      const steps = readPlanSteps(ctx.cwd || process.cwd(), ctx);
       if (steps.length === 0) {
         ctx.ui.notify(`deep-plan: no steps in ${PLAN_PATH}. Run /plan <task> to create one.`, "info");
         return;

@@ -25,6 +25,12 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 const CONFIG_PATH = path.join(os.homedir(), ".pi", "piforge.json");
 
 // Max source-file changes allowed in a single turn before we force a checkpoint.
@@ -46,7 +52,7 @@ function isThinkPath(filePath: string): boolean {
 // Read "## Status: ..." from _state.md; true if it says complete/done.
 function taskMarkedComplete(cwd: string): boolean {
   try {
-    const content = fs.readFileSync(path.join(cwd, ".think", "_state.md"), "utf-8");
+    const content = fs.readFileSync(path.join(sessionThinkDir(cwd), "_state.md"), "utf-8");
     const m = content.match(/##\s*Status:\s*([^\n]+)/i);
     if (!m) return false;
     return /\b(complete|completed|done|finished)\b/i.test(m[1]);

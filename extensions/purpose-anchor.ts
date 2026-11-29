@@ -22,6 +22,12 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
 
 function isEnabled(): boolean {
@@ -98,7 +104,7 @@ export default function (pi: ExtensionAPI) {
   const ABSOLUTE_BACKSTOP = 15;
 
   pi.on("session_start", async (_event: any, ctx: any) => {
-    const thinkDir = path.join(ctx.cwd, ".think");
+    const thinkDir = sessionThinkDir(ctx.cwd, ctx);
     const purposeFile = path.join(thinkDir, "_purpose.md");
 
     if (fs.existsSync(purposeFile)) {
@@ -128,7 +134,7 @@ export default function (pi: ExtensionAPI) {
     if (firstPromptCaptured || !lastUserPrompt) return;
     firstPromptCaptured = true;
 
-    const thinkDir = path.join(ctx.cwd, ".think");
+    const thinkDir = sessionThinkDir(ctx.cwd, ctx);
     const purposeFile = path.join(thinkDir, "_purpose.md");
 
     // Don't overwrite an existing purpose — session continuations keep the original
@@ -142,7 +148,7 @@ export default function (pi: ExtensionAPI) {
 
   // After compaction: re-inject purpose + state so Pi re-orients
   pi.on("session_compact", async (_event: any, ctx: any) => {
-    const thinkDir = path.join(ctx.cwd, ".think");
+    const thinkDir = sessionThinkDir(ctx.cwd, ctx);
     const purposeFile = path.join(thinkDir, "_purpose.md");
     const stateFile = path.join(thinkDir, "_state.md");
     const summaryFile = path.join(thinkDir, "_summary.md");
@@ -226,7 +232,7 @@ Files to read: ${files.join(", ") || ".think/_state.md"}`;
   pi.registerCommand("purpose", {
     description: "View or set the session purpose. Usage: /purpose or /purpose \"new purpose\"",
     handler: async (args: any, ctx: any) => {
-      const thinkDir = path.join(ctx.cwd, ".think");
+      const thinkDir = sessionThinkDir(ctx.cwd, ctx);
       const purposeFile = path.join(thinkDir, "_purpose.md");
       const input = (args?.trim() ?? "").replace(/^["']|["']$/g, "");
 
@@ -250,7 +256,7 @@ Files to read: ${files.join(", ") || ".think/_state.md"}`;
   pi.registerCommand("purpose-clear", {
     description: "Clear the session purpose",
     handler: async (_args: any, ctx: any) => {
-      const purposeFile = path.join(ctx.cwd, ".think", "_purpose.md");
+      const purposeFile = path.join(sessionThinkDir(ctx.cwd, ctx), "_purpose.md");
       try {
         fs.unlinkSync(purposeFile);
         firstPromptCaptured = false;
@@ -266,7 +272,7 @@ Files to read: ${files.join(", ") || ".think/_state.md"}`;
     description: 'Add a persistent note. Usage: /important "text" or /important -compact "text"',
     handler: async (args: any, ctx: any) => {
       const raw = (args ?? "").trim();
-      const thinkDir = path.join(ctx.cwd, ".think");
+      const thinkDir = sessionThinkDir(ctx.cwd, ctx);
       const purposeFile = path.join(thinkDir, "_purpose.md");
 
       // /important clear — remove ## Important section

@@ -47,6 +47,8 @@ function subPiModelFlags(): string {
 
 
 const execAsync = promisify(exec);
+// STDIN FOR SUB-PI CALLS: exec() RUNS THROUGH cmd.exe ON WINDOWS, WHICH HAS NO /dev/null (ITS NULL DEVICE IS NUL)
+const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 
 const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
 
@@ -464,7 +466,7 @@ ${chunks[k]}
 
     try {
       const { stdout } = await execAsync(
-        `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${pf}" < /dev/null`,
+        `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${pf}" < ${DEV_NULL}`,
         { cwd, timeout: SUB_PI_TIMEOUT }
       );
       chunkSummaries.push((stdout || "").trim());
@@ -497,7 +499,7 @@ ${merged}`;
 
   try {
     const { stdout } = await execAsync(
-      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${mf}" < /dev/null`,
+      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${mf}" < ${DEV_NULL}`,
       { cwd, timeout: SUB_PI_TIMEOUT }
     );
     let output = (stdout || "").trim();
@@ -598,7 +600,7 @@ async function processFile(
   const startTime = Date.now();
   try {
     const { stdout } = await execAsync(
-      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < /dev/null`,
+      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < ${DEV_NULL}`,
       { cwd, timeout: SUB_PI_TIMEOUT }
     );
     let output = (stdout || "").trim();
@@ -735,7 +737,7 @@ Output ONLY the answer.`;
 
   try {
     const { stdout } = await execAsync(
-      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < /dev/null`,
+      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < ${DEV_NULL}`,
       { cwd, timeout: SUB_PI_TIMEOUT }
     );
     const answer = (stdout || "").trim();

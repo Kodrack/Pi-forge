@@ -39,12 +39,24 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 const CONFIG_PATH = path.join(os.homedir(), ".pi", "piforge.json");
 
 // ---------- TUNABLES ----------
-// The oracle. Relative to the project root; .think/ is a per-session symlink,
-// so each Pi tab gets its own acceptance test.
+// The oracle, as the model sees it. On disk it lives in this session's .think
+// folder (session-manager.ts), so each Pi tab gets its own acceptance test.
 const ACCEPTANCE_PATH = ".think/_acceptance.sh";
+
+// REAL LOCATION, RELATIVE TO cwd WITH FORWARD SLASHES SO bash ACCEPTS IT ON WINDOWS TOO
+function acceptanceFile(cwd: string): string {
+  const rel = path.relative(cwd, path.join(sessionThinkDir(cwd), "_acceptance.sh"));
+  return rel.split(path.sep).join("/");
+}
 
 // Hard kill for a hanging test. A local model will happily write an acceptance
 // script that waits on stdin forever.
@@ -101,7 +113,7 @@ function bashWritesCode(command: string): boolean {
 
 function acceptanceExists(cwd: string): boolean {
   try {
-    return fs.statSync(path.join(cwd, ACCEPTANCE_PATH)).size > 0;
+    return fs.statSync(path.join(cwd, acceptanceFile(cwd))).size > 0;
   } catch {
     return false;
   }
@@ -110,7 +122,7 @@ function acceptanceExists(cwd: string): boolean {
 // Run the oracle. Resolves { code, out }; code -1 means it timed out.
 function runAcceptance(cwd: string): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
-    const proc = spawn("bash", [ACCEPTANCE_PATH], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn("bash", [acceptanceFile(cwd)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     proc.stdout.on("data", (d) => (out += d));
     proc.stderr.on("data", (d) => (out += d));

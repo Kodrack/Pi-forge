@@ -24,6 +24,12 @@ import { promisify } from "util";
 import * as https from "https";
 import * as http from "http";
 
+// THIS SESSION'S .think FOLDER (SEE session-manager.ts), ELSE THE SHARED <cwd>/.think
+function sessionThinkDir(cwd: string, ctx?: any): string {
+  const resolve = (globalThis as any).__piforgeThinkDir;
+  return typeof resolve === "function" ? resolve(cwd, ctx) : path.join(cwd, ".think");
+}
+
 // Pin the sub-Pi to the SAME provider/model as the main session.
 //
 // A sub-Pi subprocess otherwise resolves its own default model, and if that
@@ -45,6 +51,8 @@ function subPiModelFlags(): string {
 
 
 const execAsync = promisify(exec);
+// STDIN FOR SUB-PI CALLS: exec() RUNS THROUGH cmd.exe ON WINDOWS, WHICH HAS NO /dev/null (ITS NULL DEVICE IS NUL)
+const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
@@ -252,7 +260,7 @@ function extractContent(html: string): string {
 // Read purpose from _purpose.md
 function readPurpose(cwd: string): string {
   try {
-    return fs.readFileSync(path.join(cwd, ".think", "_purpose.md"), "utf-8").trim();
+    return fs.readFileSync(path.join(sessionThinkDir(cwd), "_purpose.md"), "utf-8").trim();
   } catch {
     return "";
   }
@@ -355,7 +363,7 @@ Write a clear, actionable summary (max 400 words) using ONLY the content above. 
     let rawOut = "";
     try {
       const { stdout } = await execAsync(
-        `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < /dev/null`,
+        `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < ${DEV_NULL}`,
         { cwd: searchDir, timeout: SUB_PI_TIMEOUT }
       );
       rawOut = (stdout || "").trim();

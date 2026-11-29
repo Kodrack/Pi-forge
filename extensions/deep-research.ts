@@ -33,6 +33,8 @@ import * as http from "http";
 import { promisify } from "util";
 
 const execAsync = promisify(exec);
+// STDIN FOR SUB-PI CALLS: exec() RUNS THROUGH cmd.exe ON WINDOWS, WHICH HAS NO /dev/null (ITS NULL DEVICE IS NUL)
+const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ── CONFIG ──────────────────────────────────────────────────────────────────
@@ -166,7 +168,7 @@ async function subPi(prompt: string, tmpDir: string, tag: string, cwd: string, l
   let raw = "";
   try {
     const { stdout } = await execAsync(
-      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < /dev/null`,
+      `pi --no-session --no-extensions --no-tools --thinking off --offline ${subPiModelFlags()} -p "@${promptFile}" < ${DEV_NULL}`,
       { cwd, timeout: SUB_PI_TIMEOUT }
     );
     raw = (stdout || "").trim();
