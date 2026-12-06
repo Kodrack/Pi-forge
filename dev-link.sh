@@ -10,7 +10,7 @@ set -e
 PIFORGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PI_DIR="$HOME/.pi/agent"
 
-mkdir -p "$PI_DIR/extensions" "$PI_DIR/skills/incremental-codegen"
+mkdir -p "$PI_DIR/extensions" "$PI_DIR/skills/incremental-codegen" "$PI_DIR/prompts"
 
 # Limits used to be tuned by editing the installed incremental-guard.ts; linking
 # replaces it. Move any such edits into ~/.pi/piforge.json first.
@@ -23,6 +23,14 @@ for f in "$PIFORGE_DIR/extensions/"*.ts; do
   base="$(basename "$f")"
   ln -sfn "$f" "$PI_DIR/extensions/$base"
   echo "  ~/.pi/agent/extensions/$base → repo"
+done
+
+# Prompt templates (/explain …) — Pi loads ~/.pi/agent/prompts/*.md as slash commands
+for f in "$PIFORGE_DIR/prompts/"*.md; do
+  [ -e "$f" ] || continue
+  base="$(basename "$f")"
+  ln -sfn "$f" "$PI_DIR/prompts/$base"
+  echo "  ~/.pi/agent/prompts/$base → repo"
 done
 
 # Skill + /guide doc (edited less often, but link them too for consistency)

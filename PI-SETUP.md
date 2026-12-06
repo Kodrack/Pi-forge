@@ -1237,6 +1237,7 @@ Three real-world prompts tested after full stack was operational:
 | `/piforge set <ext>.<key> <value>` | Override a limit on this machine (saved to `~/.pi/piforge.json`; `/reload` to apply) |
 | `/piforge reset <ext>.<key>\|<ext>\|all` | Remove override(s) — back to the shipped defaults |
 | `/sessions` | Show this session's `.think` folder + recent sessions with their task |
+| `/explain <file> — <one thing>` | Build an animated HTML page explaining that one thing from the real code, then a claim → code-line table (prompt template `prompts/explain.md`) |
 | `/branch` | Print (and copy) `pi --fork <snapshot>` to open this chat as an independent branch in another terminal |
 | `/forget <name>` | Remove a knowledge file from active set (e.g., `/forget playwright-testing`) |
 | `/forget` | List currently active knowledge files |
@@ -1357,6 +1358,8 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
     ├── skills/
     │   └── incremental-codegen/
     │       └── SKILL.md
+    ├── prompts/
+    │   └── explain.md                  ← /explain prompt template
     └── extensions/
         ├── incremental-guard.ts        ← blocks oversized write/edit calls
         ├── thinking-guard.ts           ← stops reasoning spirals
