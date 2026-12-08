@@ -26,6 +26,7 @@ echo "✓ pi found: $(which pi)"
 # ---------- 2. Create ~/.pi/agent directories ----------
 mkdir -p "$PI_DIR/extensions"
 mkdir -p "$PI_DIR/skills/incremental-codegen"
+mkdir -p "$PI_DIR/prompts"
 echo "✓ ~/.pi/agent directories ready"
 
 # ---------- 2b. Keep machine tuning across the update ----------
@@ -41,6 +42,16 @@ for f in "$PIFORGE_DIR/extensions/"*.ts; do
   echo "    ~/.pi/agent/extensions/$base"
 done
 echo "✓ Extensions installed"
+
+# ---------- 3b. Copy prompt templates (/explain …) ----------
+# Pi loads ~/.pi/agent/prompts/*.md natively as slash commands.
+for f in "$PIFORGE_DIR/prompts/"*.md; do
+  [ -e "$f" ] || continue
+  base="$(basename "$f")"
+  cp "$f" "$PI_DIR/prompts/$base"
+  echo "    ~/.pi/agent/prompts/$base"
+done
+echo "✓ Prompt templates installed"
 
 # ---------- 4. Copy piforge guide ----------
 cp "$PIFORGE_DIR/config/piforge-self.md" "$HOME/.pi/piforge-self.md"
@@ -142,5 +153,6 @@ echo "    /guide                      — load PiForge guide into context"
 echo "    /important \"note\"            — persistent note (survives compaction)"
 echo "    /important -compact \"note\"  — same + force compaction after"
 echo "    /q \"message\"                — queue work for after Pi finishes"
+echo "    /explain <file> — <one thing> — animated HTML explainer page, verified against the code"
 echo "  Pi can also call distill_codebase as a tool autonomously."
 echo ""

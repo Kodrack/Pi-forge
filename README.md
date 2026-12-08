@@ -323,6 +323,25 @@ Like a git commit: every paste opens a **new** branch starting from that exact p
 
 Set once per session (no timers, no LLM calls), shown between the prompt box and pi's footer (the voice-input `è` status stays below it). Entries of disabled or missing extensions are left out.
 
+### Code explainer pages (`/explain` — a prompt template)
+
+| File | What it does |
+|---|---|
+| `prompts/explain.md` | `/explain <file/folder> — <the ONE thing>` — turns real code into one self-contained, animated HTML page that explains it in plain words |
+
+Not an extension: a Pi prompt template (Pi loads `~/.pi/agent/prompts/*.md` as slash commands; `install.sh` copies it there, `dev-link.sh` links it). The model follows a fixed recipe:
+
+1. **Read the actual code** — scoped to the one thing asked, real constants and pipeline order, and what the code never sees.
+2. **Simple speak in chat first** — plain steps with one physical analogy each; no page yet.
+3. **Build the page in small chunks** (≤ ~200 lines per tool call, so the guards never truncate it): a live hero demo running the code's real rules in JS, one STEP section per explanation step, a recipe card of all constants, an HONESTY BOX of what the method can't know.
+4. **Honesty pass** — re-check every claim against the code and reply with a claim → code-line table.
+
+```
+/explain src/checkpoint.py — how it counts repetitions
+```
+
+The page is saved next to the source code and opened. If the scope is missing or covers a whole system, the model asks you to narrow it first. Per-machine additions (a longer recipe, a reference example of a good page) go in `~/.pi/explain.local.md` — read first when present, never in git.
+
 ### Purpose anchor (anti-drift after compaction)
 
 | Extension | What it does | Default |
