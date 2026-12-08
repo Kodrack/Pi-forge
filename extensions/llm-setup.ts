@@ -6,7 +6,6 @@
 //
 //   "llm": {
 //     "lmstudio": "http://127.0.0.1:1234",        LM Studio server (this PC or another machine)
-//     "localai":  "http://127.0.0.1:1240",        local-ai-server manager (optional)
 //     "openai":   "http://192.168.1.60:8000",     any other OpenAI-compatible server (optional:
 //                                                 llama-server, vLLM, Ollama…) → provider "lan-openai"
 //     "contexts": {                               filled by the first-use question, per machine
@@ -23,7 +22,7 @@
 //     OpenAI server that reports its context (vLLM, llama-server) is not asked.
 //   - background pi runs (no UI) never get asked: they use the saved value or 32k.
 //
-// /lmstudio, /localai and /model are unchanged: they keep reading models.json.
+// /lmstudio and /model are unchanged: they keep reading models.json.
 //
 // Commands:
 //   /llm                       — menu: setup, reset, addresses, contexts
@@ -32,7 +31,6 @@
 //   /llm scan                  — list the model servers found on this PC and the LAN
 //   /llm status                — addresses, reachability, models and their contexts
 //   /llm lmstudio <address>    — point at another LM Studio (e.g. 192.168.1.50 -> :1234)
-//   /llm localai <address>     — point at another local-ai-server (default port 1240)
 //   /llm openai <address>      — point at an OpenAI-compatible server (default port 8080)
 //   /llm refresh               — rediscover the models now
 //   /llm ctx <model> <tokens>  — change the saved context of a model on the current machine
@@ -59,20 +57,20 @@ const DEFAULT_MAX_TOKENS = 16_384;
 const CTX_CHOICES = [32_768, 65_536, 131_072, 262_144];
 
 // Scan: TCP connect first (cheap), HTTP identify only the open ports.
-const SCAN_PORTS = [1234, 1240, 8080, 8000, 11434]; // LM Studio, local-ai, llama-server, vLLM, Ollama
+const SCAN_PORTS = [1234, 8080, 8000, 11434]; // LM Studio, llama-server, vLLM, Ollama
 const SCAN_CONNECT_MS = 400;
 const SCAN_PARALLEL = 200;
 const SCAN_MAX_SUBNETS = 4;
 const SKIP_INTERFACES = /mullvad|wireguard|tailscale|zerotier|vethernet|virtualbox|vmware|hyper-v|wsl|loopback|bluetooth|docker/i;
 
-type Kind = "lmstudio" | "localai" | "openai";
-const PROVIDER: Record<Kind, string> = { lmstudio: "lmstudio", localai: "localai", openai: "lan-openai" };
-const DEFAULT_PORT: Record<Kind, string> = { lmstudio: "1234", localai: "1240", openai: "8080" };
-const KIND_LABEL: Record<Kind, string> = { lmstudio: "LM Studio", localai: "local-ai", openai: "OpenAI API" };
+type Kind = "lmstudio" | "openai";
+const KINDS: Kind[] = ["lmstudio", "openai"];
+const PROVIDER: Record<Kind, string> = { lmstudio: "lmstudio", openai: "lan-openai" };
+const DEFAULT_PORT: Record<Kind, string> = { lmstudio: "1234", openai: "8080" };
+const KIND_LABEL: Record<Kind, string> = { lmstudio: "LM Studio", openai: "OpenAI API" };
 
 interface LlmConfig {
   lmstudio?: string;
-  localai?: string;
   openai?: string;
   contexts?: Record<string, Record<string, number>>;
 }
@@ -137,19 +135,19 @@ const hasLlmSection = () => !!readJson(PIFORGE_CONFIG)?.llm;
 // First run: take the addresses and the contexts already in models.json, so the
 // setup starts exactly where the hand-written file was.
 function loadLlmConfig(): LlmConfig {
-  const existing = readJson(PIFORGE_CONFIG)?.llm as LlmConfig | undefined;
+  const existing = readJson(PIFORGE_CONFIG)?.llm as (LlmConfig & { localai?: string }) | undefined;
+  // "localai" came from the dropped local-ai-server support: clean it out.
+  if (existing && "localai" in existing) return updateLlmConfig((llm: any) => void delete llm.localai);
   if (existing) return existing;
 
   const providers = readJson(MODELS_JSON)?.providers ?? {};
   const lmstudio = providers.lmstudio?.baseUrl ? normalizeAddress(providers.lmstudio.baseUrl, DEFAULT_PORT.lmstudio) : undefined;
-  const localai = providers.localai?.baseUrl ? normalizeAddress(providers.localai.baseUrl, DEFAULT_PORT.localai) : undefined;
   const known: Record<string, number> = {};
   for (const m of providers.lmstudio?.models ?? []) {
     if (m?.id && typeof m.contextWindow === "number") known[m.id] = m.contextWindow;
   }
   return updateLlmConfig((llm) => {
     if (lmstudio) llm.lmstudio = lmstudio;
-    if (localai) llm.localai = localai;
     llm.contexts = llm.contexts ?? {};
     if (lmstudio) llm.contexts[hostKey(lmstudio)] = { ...known, ...(llm.contexts[hostKey(lmstudio)] ?? {}) };
   });
@@ -237,12 +235,8 @@ async function discoverOpenAI(base: string): Promise<ServerModel[]> {
     });
 }
 
-// What answers on host:port? local-ai first: it also proxies /v1.
+// What answers on host:port? LM Studio first: it also answers /v1/models.
 async function identify(address: string): Promise<FoundServer | undefined> {
-  try {
-    const s = await getJson(`${address}/manager/status`, 1500);
-    if (typeof s?.state === "string") return { kind: "localai", address, detail: `${s.model ?? "?"} — ${s.state}` };
-  } catch {}
   try {
     const r = await getJson(`${address}/api/v1/models`, 1500);
     if (Array.isArray(r?.models)) {
@@ -357,30 +351,24 @@ function buildProvider(llm: LlmConfig, kind: Kind, found: ServerModel[] | undefi
 
 type Found = Partial<Record<Kind, ServerModel[]>>;
 
-// Writes models.json (pi's own file, read by /lmstudio and /localai too) and registers the
+// Writes models.json (pi's own file, read by /lmstudio too) and registers the
 // same providers live, so /model shows the change without a /reload. Providers of servers
 // that are not configured are left as they are.
 function applyProviders(pi: ExtensionAPI, llm: LlmConfig, found: Found, writeFile: boolean): boolean {
   const file = readJson(MODELS_JSON) ?? { providers: {} };
   file.providers = file.providers ?? {};
-  for (const kind of ["lmstudio", "openai"] as Kind[]) {
+  for (const kind of KINDS) {
     const name = PROVIDER[kind];
     if (!llm[kind]) continue;
     // A generic server never reached has nothing worth writing yet.
     if (!found[kind] && !file.providers[name]?.models?.length) continue;
     file.providers[name] = buildProvider(llm, kind, found[kind], file.providers[name]);
   }
-  if (llm.localai && file.providers.localai) {
-    file.providers.localai = { ...file.providers.localai, baseUrl: `${llm.localai}/v1` };
-  }
   const changed = writeFile ? writeJson(MODELS_JSON, file, MODELS_BACKUP) : false;
 
-  for (const kind of ["lmstudio", "openai"] as Kind[]) {
+  for (const kind of KINDS) {
     const p = file.providers[PROVIDER[kind]];
     if (llm[kind] && p?.models?.length) pi.registerProvider(PROVIDER[kind], p);
-  }
-  if (llm.localai && file.providers.localai?.models?.length) {
-    pi.registerProvider("localai", { baseUrl: file.providers.localai.baseUrl });
   }
   return changed;
 }
@@ -531,7 +519,7 @@ async function findServers(ctx: any): Promise<FoundServer[] | undefined> {
 async function runSetup(pi: ExtensionAPI, ctx: any): Promise<boolean> {
   let found = await findServers(ctx);
   while (found && found.length === 0) {
-    ctx.ui.notify("llm-setup: no LM Studio / local-ai / OpenAI server found there", "warning");
+    ctx.ui.notify("llm-setup: no LM Studio / OpenAI server found there", "warning");
     found = await findServers(ctx);
   }
   if (!found) return false;
@@ -552,7 +540,7 @@ async function runSetup(pi: ExtensionAPI, ctx: any): Promise<boolean> {
 
   loadLlmConfig();
   updateLlmConfig((llm) => {
-    for (const k of ["lmstudio", "localai", "openai"] as Kind[]) {
+    for (const k of KINDS) {
       if (picked[k]) llm[k] = picked[k];
       else delete llm[k];
     }
@@ -585,7 +573,7 @@ async function runReset(pi: ExtensionAPI, ctx: any) {
 function statusText(r: RefreshResult): string {
   const { llm, found, errors } = r;
   const lines: string[] = [];
-  for (const kind of ["lmstudio", "localai", "openai"] as Kind[]) {
+  for (const kind of KINDS) {
     const address = llm[kind];
     const label = `${KIND_LABEL[kind]}:`.padEnd(12);
     if (!address) {
@@ -608,7 +596,7 @@ export default function (pi: ExtensionAPI) {
     if (isDisabled()) return;
     // Nothing configured anywhere yet: run the wizard instead of guessing.
     const providers = readJson(MODELS_JSON)?.providers ?? {};
-    if (ctx.hasUI && !hasLlmSection() && !providers.lmstudio && !providers.localai) {
+    if (ctx.hasUI && !hasLlmSection() && !providers.lmstudio) {
       ctx.ui.notify("llm-setup: no local model server configured yet — let's find one", "info");
       if (!(await runSetup(pi, ctx))) return;
     }
@@ -640,11 +628,6 @@ export default function (pi: ExtensionAPI) {
       llm[kind] = address;
     });
     const r = await refresh(pi, true);
-    if (kind === "localai") {
-      const ok = await fetch(`${address}/manager/status`, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS) }).then((x) => x.ok).catch(() => false);
-      ctx.ui.notify(`llm-setup: local-ai → ${address} ${ok ? "✓ reachable" : "✗ not reachable (saved anyway)"}`, ok ? "info" : "warning");
-      return;
-    }
     ctx.ui.notify(`llm-setup: ${KIND_LABEL[kind]} → ${address}\n${statusText(r)}`, r.errors[kind] ? "warning" : "info");
   };
 
@@ -655,7 +638,7 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.notify(`llm-setup: ${modelId} → ${ctxLen} ctx on ${hostKey(llm[kind]!)} (next load; /lmstudio to reload now)`, "info");
   };
 
-  const usage = "usage: /llm [setup | reset | scan | status | refresh | lmstudio <address> | localai <address> | openai <address> | ctx <model> <tokens>]";
+  const usage = "usage: /llm [setup | reset | scan | status | refresh | lmstudio <address> | openai <address> | ctx <model> <tokens>]";
 
   pi.registerCommand("llm", {
     description: "Local LLM setup: find servers (this PC / LAN scan / address), model discovery, per-model context",
@@ -677,7 +660,7 @@ export default function (pi: ExtensionAPI) {
           const found = await scan(lanHosts()).finally(() => ctx.ui.setStatus("llm-setup", undefined));
           return ctx.ui.notify(found.length ? found.map(serverRow).join("\n") : "llm-setup: no model server found on this PC or the LAN", "info");
         }
-        if (sub === "lmstudio" || sub === "localai" || sub === "openai") {
+        if (sub === "lmstudio" || sub === "openai") {
           if (!parts[1]) return ctx.ui.notify(`usage: /llm ${sub} <address>  (e.g. 192.168.1.50)`, "info");
           return await setAddress(ctx, sub, parts[1]);
         }
