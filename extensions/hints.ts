@@ -2,7 +2,7 @@
 // One fixed, dim line right under the prompt box (above pi's footer and the
 // voice-input "è" status) listing the PiForge commands you can use:
 //
-//   /branch fork this chat · /research deep web search · /ask deep code search · ctrl+c clear input
+//   /branch fork this chat · /research deep web search · /ask deep code search · /llm local model setup · ctrl+c clear input
 //   (command normal-dim, description dimmer)
 //
 // Set once per session (start, /reload, session switch), never animated or redrawn
@@ -24,6 +24,7 @@ const HINTS: [string | null, string, string][] = [
   ["branch", "/branch", "fork this chat"],
   ["deep-research", "/research", "deep web search"],
   ["code-research", "/ask", "deep code search"],
+  ["llm-setup", "/llm", "local model setup"],
   [null, "ctrl+c", "clear input"],
 ];
 

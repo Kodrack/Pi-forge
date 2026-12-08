@@ -241,6 +241,38 @@ The trigger is the bare `è` key (intercepted via a custom editor component — 
 
 Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for actions — the same API surface LM Studio's own UI uses, so per-model settings configured there still apply to anything the request doesn't specify. "Swap" unloads whatever is currently loaded before loading the target, since two big models rarely fit in VRAM together. Load requests allow up to 10 minutes (a cold 27B takes a while); the footer shows `loading <model>…` while it runs.
 
+### Local LLM setup (address, discovery, context)
+
+| Extension | What it does | Default |
+|---|---|---|
+| `llm-setup.ts` | `/llm` — one place for WHERE Pi's local models live: the `llm` section of `~/.pi/piforge.json` holds the LM Studio, local-ai and (optional) generic OpenAI-compatible server addresses, set by the `/llm setup` wizard (this PC / LAN scan / typed address) and rerun with `/llm reset`. At session start the LM Studio models are discovered (`/api/v1/models`: vision and reasoning from the server, embeddings skipped) and written into the `lmstudio` provider of `~/.pi/agent/models.json` (backup in `models.json.bak-llm-setup`), so `/model`, `/lmstudio` and `/localai` work as before. The first time a model is used on a machine Pi asks its context length once and saves it per machine | on |
+
+```
+/llm                          # menu: setup, reset, change a model's context
+/llm setup                    # wizard: This PC / Scan the local network / Type an address → pick the servers
+/llm reset                    # run the wizard again; optionally forget every saved context first
+/llm scan                     # list the model servers on this PC and the LAN
+/llm status                   # addresses, reachability, models and their saved contexts
+/llm lmstudio 192.168.1.50    # point at another LM Studio (port 1234 added, localhost → 127.0.0.1)
+/llm localai 192.168.1.50     # point at another local-ai-server (port 1240 added)
+/llm openai 192.168.1.60:8000 # any other OpenAI-compatible server → provider "lan-openai"
+/llm refresh                  # rediscover the models now
+/llm ctx <model> <tokens>     # change a saved context (applies on the next load)
+```
+
+```json
+"llm": {
+  "lmstudio": "http://127.0.0.1:1234",
+  "localai": "http://127.0.0.1:1240",
+  "openai": "http://192.168.1.60:8000",
+  "contexts": { "127.0.0.1:1234": { "qwen/qwen4-35b-a3b": 131072 } }
+}
+```
+
+**Setup wizard.** The scan tries ports 1234 (LM Studio), 1240 (local-ai), 8080 (llama-server), 8000 (vLLM) and 11434 (Ollama) on this PC and on the /24 of each real network card (VPN, WSL and Hyper-V adapters are skipped) — about 3 s. Each server found is labelled (LM Studio / local-ai / OpenAI API) with its models; pick one per kind, then Done. A typed address without a port is tried on all those ports. Cancelling keeps the previous setup.
+
+On first run the section is created from the current `models.json` (addresses and the contexts already there), so nothing changes until you change it; with no local server configured at all, the wizard starts by itself. Server unreachable → the last known models are kept and the warning points to `/llm setup`. Contexts are saved per machine, so a new address asks again. A generic OpenAI server that reports its context (vLLM, llama-server) is not asked. Background pi runs (research, distill…) never get asked: they use the saved context or 32k.
+
 ### Session isolation (per-session `.think/`)
 
 | Extension | What it does | Default |
@@ -286,7 +318,7 @@ Like a git commit: every paste opens a **new** branch starting from that exact p
 | `hints.ts` | One fixed, dim line under the prompt box with the main commands | on |
 
 ```
- /branch fork this chat · /research deep web search · /ask deep code search · ctrl+c clear input
+ /branch fork this chat · /research deep web search · /ask deep code search · /llm local model setup · ctrl+c clear input
 ```
 
 Set once per session (no timers, no LLM calls), shown between the prompt box and pi's footer (the voice-input `è` status stays below it). Entries of disabled or missing extensions are left out.
@@ -610,6 +642,7 @@ piforge/
 │   ├── branch.ts                      ← /branch: fork this chat into another terminal (pi --fork of a snapshot)
 │   ├── hints.ts                       ← fixed command-hint line under the prompt box
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
+│   ├── llm-setup.ts                   ← /llm: LM Studio / local-ai address, model discovery, context per model
 │   └── queue.ts                       ← /q "message" — post-completion task queue
 ├── knowledge/                          ← copy to your project's knowledge/ folder
 │   ├── svelte5-gotchas.md              ← Svelte 5 runes failure patterns

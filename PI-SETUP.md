@@ -211,6 +211,8 @@ source ~/.zshrc
 
 ## 4. Configure LM Studio as a provider
 
+> **Shortcut with PiForge:** once the PiForge extensions are installed, run `/llm setup` in pi instead of writing this file by hand. It finds the server (this PC, a LAN scan, or an address you type), discovers its models and writes the `lmstudio` provider into `models.json` for you; each model's context length is asked once, the first time you use it. `/llm reset` reruns it when the IP changes or something breaks. Details: README → "Local LLM setup". The manual file below is what it generates.
+
 Pi reads custom providers from `~/.pi/agent/models.json`. Create it:
 
 **File: `~/.pi/agent/models.json`**
@@ -1273,7 +1275,7 @@ pi --continue                  # resume the last session
 ## 22. Troubleshooting
 
 **`No models available`**
-LM Studio server isn't running, or `models.json` `id` doesn't match the model id from `curl /v1/models`. Check both.
+LM Studio server isn't running, or `models.json` `id` doesn't match the model id from `curl /v1/models`. Check both. With PiForge installed, `/llm status` shows whether the server answers and which models it has; `/llm setup` (or `/llm reset`) points pi at the right server again and rewrites the model list. Never use `localhost` in `baseUrl`: Node resolves it to IPv6 while LM Studio listens on IPv4 — use `127.0.0.1` (`/llm` does this for you).
 
 **`name "X" does not match parent directory "skills"`**
 The skill is a flat `.md` file. Move it into a subdirectory whose name matches the `name:` frontmatter field, and rename the file to `SKILL.md`.
