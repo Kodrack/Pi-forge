@@ -262,6 +262,7 @@ function draftLines(d: Draft): string[] {
 
 export default function (pi: ExtensionAPI) {
   let ui: any = null;
+  let isIdle: () => boolean = () => true;
   let child: ChildProcess | null = null;
   let watched: string | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -306,16 +307,28 @@ export default function (pi: ExtensionAPI) {
     draftTimer = setInterval(tick, REFRESH_MS);
   };
 
+  // RUN OVER (🏁 OR ⛔): THE FINAL BOARD MOVES INTO THE CHAT AS A MESSAGE, THE FIXED WIDGET GOES AWAY
   const finalNotice = (runDir: string) => {
-    showBoard(runDir);
+    const board = boardLines(runDir);
     const last = lastEvent(runDir);
-    if (/RUN DONE/.test(last)) {
-      // THE ENGINE NAMES THE FINAL FILE(S) IN ITS LAST EVENT: "🏁 RUN DONE · result: RANKING.md"
-      const result = last.match(/result: (.+)$/)?.[1]?.split(", ").map((f) => path.join(runDir, f)).join(", ");
-      ui?.notify(`pipeline: 🏁 done — read ${result ?? runDir} (board stays; /pipeline hide)`, "info");
-    } else {
-      ui?.notify(`pipeline: ⛔ stopped — ${last || "see engine.log"}\nFix the cause, then /pipeline resume (TODO.md and logs/ are in ${runDir})`, "warning");
+    const done = /RUN DONE/.test(last);
+    // THE ENGINE NAMES THE FINAL FILE(S) IN ITS LAST EVENT: "🏁 RUN DONE · result: RANKING.md"
+    const result = last.match(/result: (.+)$/)?.[1]?.split(", ").map((f) => path.join(runDir, f)).join(", ");
+    const summary = done
+      ? `🏁 PIPELINE DONE — read ${result ?? runDir}`
+      : `⛔ PIPELINE STOPPED — ${last || "see engine.log"}\nFix the cause, then /pipeline resume (TODO.md and logs/ are in ${runDir})`;
+    try {
+      // display: true = SHOWN IN THE CHAT; NO triggerTurn = THE MODEL IS NOT WOKEN UP BY IT
+      pi.sendMessage(
+        { customType: "pipeline-result", content: "```\n" + board.join("\n") + "\n```\n" + summary, display: true },
+        isIdle() ? { triggerTurn: false } : { deliverAs: "nextTurn" }
+      );
+      ui?.setWidget(WIDGET, undefined);
+    } catch {
+      // NO CHAT TO WRITE TO → KEEP THE BOARD ON SCREEN INSTEAD
+      showBoard(runDir);
     }
+    ui?.notify(`pipeline: ${summary.split("\n")[0]}`, done ? "info" : "warning");
   };
 
   // REFRESH THE BOARD; ALSO NOTICE WHEN AN ENGINE STARTED ELSEWHERE (OTHER WINDOW, EARLIER SESSION) ENDS
@@ -364,6 +377,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event: any, ctx: any) => {
     if (ctx.hasUI) ui = ctx.ui;
+    if (typeof ctx.isIdle === "function") isIdle = () => ctx.isIdle();
   });
 
   // THE ENGINE KEEPS RUNNING (DETACHED); ONLY THE BOARD REFRESH STOPS
