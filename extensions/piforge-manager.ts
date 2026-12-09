@@ -44,6 +44,7 @@ const TOGGLEABLE = [
   { name: "lmstudio-console",   description: "/lmstudio — list/load/unload models on the LM Studio server (interactive console)" },
   { name: "llm-setup",          description: "/llm — where Pi points: LM Studio / OpenAI server address in piforge.json, models auto-discovered, context asked once per model per machine" },
   { name: "branch",             description: "/branch — prints (and copies) a pi --fork command that opens this chat as an independent branch in another terminal" },
+  { name: "pipeline",           description: "/pipeline — runs step-by-step AI pipelines (skills/pipeline/run.py): one local pi -p session per item, code checks every output, live board" },
   { name: "hints",              description: "Fixed dim line under the prompt box (above the voice è status) with the main PiForge commands (/branch, /research, /ask) and a 3-word description; local only" },
 ];
 

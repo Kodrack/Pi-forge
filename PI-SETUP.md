@@ -148,6 +148,14 @@ All four work together. `incremental-guard` stops bad code writes. `thinking-gua
 - **What it does:** `/branch` copies the current session file to `~/.pi/agent/branch-snapshots/` and prints + copies to clipboard `cd "<project>"; pi --fork "<snapshot>"`. Each paste opens a new independent session from that frozen point; the original is untouched.
 - **Command:** `/branch`
 
+#### `pipeline.ts`
+- **Scope:** user command only — no LLM interception (except `/pipeline new`, which sends one user message)
+- **Hooks:** `session_start` (keeps the UI handle), `session_shutdown` (stops the board refresh; the engine keeps running)
+- **What it does:** starts `~/.pi/agent/skills/pipeline/run.py` DETACHED; the engine runs one clean `pi -p` session per item (no extensions/skills/context files, only the step's tools — `read`/`grep`/`find`/`ls`/`write` by default), checks every output file, and writes `STATUS.md`. The extension shows that board in an `aboveEditor` widget (a component, because pi cuts string-array widgets at 10 lines), refreshed every 3s; during `/pipeline new` the same widget shows the recipe being written (questions → recipe written → `--check` → live `--draw` → dry run), rebuilt from `.pi/pipelines/` every 3s, and notifies on 🏁 done / ⛔ stopped. `/pipeline stop` kills the engine and its sessions (process group; `taskkill /T` on Windows) and frees `run.lock`.
+- **Tool:** `pipeline_run {recipe, params}` — the model's only way to start a run; works ONLY while a `/pipeline new` is active (refused otherwise), passes the command's `--limit`, returns engine errors (missing params, bad recipe) to the model so it can fix and retry.
+- **Command:** `/pipeline list | draw <recipe> | new [--review] [--limit N] <idea> | run <recipe> KEY=VALUE… [--limit N] [--parallel N] [--model M] | resume [run] | status [run] | stop | hide`
+- **Needs:** python 3 on PATH (`python3`, or `python` / `py` on Windows). Recipes: `<project>/.pi/pipelines/<name>/`. Runs: `<project>/pipeline-runs/<name>/<date>/`. Full reference: `skills/pipeline/SCHEMA.md`.
+
 #### `hints.ts`
 - **Scope:** UI only — no LLM interception, no timers
 - **Hook:** `session_start` (sets a `belowEditor` widget once)
@@ -1241,6 +1249,9 @@ Three real-world prompts tested after full stack was operational:
 | `/sessions` | Show this session's `.think` folder + recent sessions with their task |
 | `/explain <file> — <one thing>` | Build an animated HTML page explaining that one thing from the real code, then a claim → code-line table (prompt template `prompts/explain.md`) |
 | `/branch` | Print (and copy) `pi --fork <snapshot>` to open this chat as an independent branch in another terminal |
+| `/pipeline new [--review] [--limit N] <idea>` | ONE GO: the model writes a recipe in `.pi/pipelines/<name>/`, checks it and starts the run itself (`pipeline_run` tool). `--review`: it asks ≤3 questions and your OK first |
+| `/pipeline run <recipe> KEY=VALUE… [--limit N]` | Start a run in the background: one `pi -p` session per item, code checks each output, live board above the prompt |
+| `/pipeline status \| resume \| stop \| list \| draw <recipe> \| hide` | Board · continue the latest run · stop it · recipes · preview a flow · remove the board |
 | `/forget <name>` | Remove a knowledge file from active set (e.g., `/forget playwright-testing`) |
 | `/forget` | List currently active knowledge files |
 | `/guide` | Load PiForge self-documentation into context on demand |
@@ -1331,6 +1342,7 @@ On a fresh machine, in order:
 - [ ] `~/.pi/agent/extensions/session-manager.ts` created
 - [ ] `~/.pi/agent/extensions/branch.ts` created
 - [ ] `~/.pi/agent/extensions/hints.ts` created
+- [ ] `~/.pi/agent/extensions/pipeline.ts` created + `~/.pi/agent/skills/pipeline/` folder (SKILL.md, run.py, SCHEMA.md, templates/, examples/) + python 3 on PATH
 - [ ] `~/.pi/agent/extensions/loop-guard.ts` created
 - [ ] `~/.pi/agent/extensions/queue.ts` created
 - [ ] `~/.pi/piforge.json` created (`{ "disabled": ["plan-clarify", "explore", "distill-awareness", "loop-guard"] }`)
@@ -1358,8 +1370,9 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
     ├── models.json
     ├── settings.json
     ├── skills/
-    │   └── incremental-codegen/
-    │       └── SKILL.md
+    │   ├── incremental-codegen/
+    │   │   └── SKILL.md
+    │   └── pipeline/                   ← /pipeline engine (run.py) + recipe skill, SCHEMA.md, templates/, examples/
     ├── prompts/
     │   └── explain.md                  ← /explain prompt template
     └── extensions/
@@ -1375,6 +1388,7 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
         ├── session-manager.ts          ← per-session .think/ folder + path redirect
         ├── branch.ts                   ← /branch: fork this chat into another terminal
         ├── hints.ts                    ← fixed command-hint line under the prompt box
+        ├── pipeline.ts                 ← /pipeline: step-by-step pipelines in the background + live board
         ├── loop-guard.ts               ← repetition loop + malformed call detection (off by default)
         └── queue.ts                    ← /q post-completion task queue
 ```

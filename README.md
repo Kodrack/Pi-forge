@@ -340,6 +340,52 @@ Not an extension: a Pi prompt template (Pi loads `~/.pi/agent/prompts/*.md` as s
 
 The page is saved next to the source code and opened. If the scope is missing or covers a whole system, the model asks you to narrow it first. Per-machine additions (a longer recipe, a reference example of a good page) go in `~/.pi/explain.local.md` — read first when present, never in git.
 
+### Step-by-step pipelines (`/pipeline` — code runs the steps, the model does one small job at a time)
+
+| File | What it does | Default |
+|---|---|---|
+| `extensions/pipeline.ts` | `/pipeline` command: starts / stops the engine in the background and shows its live board above the prompt | on |
+| `skills/pipeline/run.py` | THE ENGINE (python 3, stdlib only): owns the TODO list, starts one `pi -p` session per item, checks every output file, draws the board | — |
+| `skills/pipeline/SKILL.md` | teaches the model to WRITE recipes (never to run them) | — |
+| `skills/pipeline/SCHEMA.md`, `templates/`, `examples/claims-audit/` | recipe reference, starting prompts, one full worked recipe | — |
+
+A local model cannot hold "scan 200 files, merge duplicates, verify each one, then report" in one session. A pipeline splits that into **steps**; every step runs **one fresh `pi -p` session per item** (per chunk of files, per issue…), and each session writes **one file**. The session's own "I'm done" counts for nothing: **code** checks the file against a contract (required `VERDICT:` line, size cap, every file of the chunk listed under `FILES READ:`); a bad file is retried, 3 failures stop the run and hand it back to you. Steps are barriers, `VERDICT` words route items into IF branches, and everything lives in files — so a run survives crashes, closed windows and reboots.
+
+```
+/pipeline draw claims-audit
+PIPELINE · claims-audit · PREVIEW (nothing has run)
+──────────────────────────────────────────────────────────────────────────────
+⏸ 1 list                              [list]     code, no AI
+⏸ 2 scan                                         1 agent per item
+⏸ 3 coverage                          [coverage] code, no AI
+⏸ 4 dedupe                                       1 agent
+⏸ 5 verify                                       1 agent per item
+   ├─ REAL ─→ ⏸ 6 impact                         1 agent per item
+   │              ├─ HIGH ─→ ⏸ 7 fix             1 agent per item
+   │              └─ LOW ─→ ⏸ 8 note             1 agent per item
+   └─ FALSE ─→ (ends here)
+⏸ 9 report                                       1 agent
+```
+
+```
+/pipeline new for every TODO comment in src/, decide if it is still needed   # ONE GO: the model writes .pi/pipelines/<name>/, checks it, STARTS THE RUN itself
+/pipeline new --review --limit 3 review every .ts file in extensions/ and rank them   # asks ≤3 questions + your OK before running; 3 items per step
+/pipeline run claims-audit TARGET=src PURPOSE="role checks" INCLUDE="**/*.py" --limit 3   # dry run: 3 items per step
+/pipeline run claims-audit TARGET=src PURPOSE="role checks"                  # real run, in the background
+/pipeline status · /pipeline stop · /pipeline resume · /pipeline list · /pipeline hide
+```
+
+- **Recipes** live in the project: `.pi/pipelines/<name>/pipeline.json` + `prompts/*.md`. **Runs** go to `pipeline-runs/<name>/<date>/`: a frozen copy of the recipe, one folder per step, `STATUS.md` (board), `TODO.md`, `events.log`, `logs/` (prompt + output of every session), `_side-notes.md`, `REPORT.md`.
+- **Clean sessions.** Each item runs `pi -p --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --offline --tools <the step's tools> @<prompt file>`. No guards, no `AGENTS.md`, no `.think/`: the step prompt + the generated output contract are the whole job. Add guards per recipe with `pi_args` (e.g. `["-e", "/abs/path/thinking-guard.ts"]`).
+- **Read-only by default.** Steps get `read`/`grep`/`find`/`ls`/`write`. `edit` or `bash` need `"writes_approved": true` in the recipe; `--check` refuses them otherwise (pi cannot limit bash to some commands).
+- **One at a time.** `pi` sessions run one by one (`max_parallel`, default 1) — a local server usually answers one request at a time. `--parallel N` if yours serves more.
+- **One go by default.** `/pipeline new` writes the recipe and then the model starts the run through the `pipeline_run` tool — which only works during a `/pipeline new`, so the model can never start runs on its own. `--review` makes it stop for your OK after the drawing; `--limit N` is passed to the run.
+- **Always a board.** From `/pipeline new` to the end of the run, a board above the prompt shows what is happening, rebuilt by code from the files every 3s: while the recipe is written it shows `questions → recipe written → check → flow (the live drawing) → dry run`; `/pipeline run` replaces it with the run board. `/pipeline hide` removes it.
+- **Background + resume.** The engine runs detached: closing pi does not stop it, `/pipeline resume` shows its board again (or continues a stopped run). A `run.lock` in the run folder stops two engines on the same run.
+- **By hand.** `run.py` also has step-by-step flags (`--plan`, `--start`, `--finish`, `--retry`, `--redo` …) to drive or repair a run from a terminal — e.g. `--retry <step>` after an item failed 3 times.
+
+Needs **python 3** on PATH. Disable with `/piforge disable pipeline`.
+
 ### Purpose anchor (anti-drift after compaction)
 
 | Extension | What it does | Default |
@@ -412,9 +458,10 @@ Queue messages while Pi is working. Each item is delivered one at a time after P
 /q clear                        # clear all queued items
 ```
 
-### 1 soft-enforcement skill
+### 2 skills
 
-`incremental-codegen` — SKILL.md that teaches the model the skeleton → edit workflow. Works alongside the hard guards.
+- `incremental-codegen` — SKILL.md that teaches the model the skeleton → edit workflow. Works alongside the hard guards.
+- `pipeline` — teaches the model to write `/pipeline` recipes; the folder also holds the `run.py` engine (see [Step-by-step pipelines](#step-by-step-pipelines-pipeline--code-runs-the-steps-the-model-does-one-small-job-at-a-time)).
 
 ### Knowledge folder
 
@@ -541,6 +588,7 @@ Then `/reload` (or restart `pi`). What an update touches, and what it never does
 - [Pi coding agent](https://github.com/mariozechner/pi-coding-agent) — `npm install -g @mariozechner/pi-coding-agent`
 - [LM Studio](https://lmstudio.ai) with a model loaded and server running on `:1234`
 - Node.js ≥ 20
+- Python 3 — only for `/pipeline` (the engine uses the standard library only)
 
 **Recommended model:** `qwen3.6-35b-a3b` at Q2_K_XL quantization (Unsloth). Runs on consumer hardware via LM Studio.
 
@@ -658,6 +706,7 @@ piforge/
 │   ├── session-manager.ts             ← per-session .think/ folder (.think-sessions/<id>/.think), path redirect
 │   ├── branch.ts                      ← /branch: fork this chat into another terminal (pi --fork of a snapshot)
 │   ├── hints.ts                       ← fixed command-hint line under the prompt box
+│   ├── pipeline.ts                    ← /pipeline: run step-by-step pipelines in the background + live board
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
 │   ├── llm-setup.ts                   ← /llm: LM Studio / OpenAI server address, model discovery, context per model
 │   └── queue.ts                       ← /q "message" — post-completion task queue
@@ -670,8 +719,14 @@ piforge/
 ├── config/
 │   ├── piforge-self.md                 ← PiForge guide (installed to ~/.pi/, loaded via /guide)
 ├── skills/
-│   └── incremental-codegen/
-│       └── SKILL.md                    ← soft-enforcement skill
+│   ├── incremental-codegen/
+│   │   └── SKILL.md                    ← soft-enforcement skill
+│   └── pipeline/                       ← installed as a whole folder
+│       ├── SKILL.md                    ← how the model writes recipes
+│       ├── run.py                      ← THE ENGINE (python 3, stdlib): TODO list, pi -p per item, output checks, board
+│       ├── SCHEMA.md                   ← pipeline.json reference
+│       ├── templates/                  ← starting prompts (collect, scan, dedupe, foreach, verify, index, report)
+│       └── examples/claims-audit/      ← full worked recipe (list → scan → coverage → dedupe → verify → IF → report)
 ├── config/
 │   ├── models.json                     ← LM Studio provider config template
 │   ├── settings.json                   ← Pi global settings

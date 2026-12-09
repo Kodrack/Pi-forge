@@ -65,6 +65,13 @@ echo "    cp -r $PIFORGE_DIR/knowledge/ <your-project>/knowledge/"
 cp "$PIFORGE_DIR/skills/incremental-codegen/SKILL.md" "$PI_DIR/skills/incremental-codegen/SKILL.md"
 echo "✓ Skill installed: incremental-codegen"
 
+# Pipeline skill = a whole folder (SKILL.md + run.py engine + templates + example).
+# Replace it entirely (also drops a dev-link.sh symlink) so removed files don't linger.
+rm -rf "$PI_DIR/skills/pipeline"
+cp -R "$PIFORGE_DIR/skills/pipeline" "$PI_DIR/skills/pipeline"
+rm -rf "$PI_DIR/skills/pipeline/__pycache__"
+echo "✓ Skill installed: pipeline (engine for /pipeline — needs python 3)"
+
 # ---------- 5b. Global AGENTS.md (workflow contract) ----------
 # Pi loads ~/.pi/agent/AGENTS.md natively as a GLOBAL context file in every
 # project, before any project-local AGENTS.md. The PiForge workflow contract

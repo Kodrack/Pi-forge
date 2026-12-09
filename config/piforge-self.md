@@ -31,6 +31,7 @@ Always write to `.think/…` — it is automatically this session's own folder (
 - `/l1 /l2 /l3 "question"` — query distill levels
 - `/sessions` — show this session's .think folder + recent sessions (go back to one with pi's `/resume`)
 - `/branch` — user command: prints a `pi --fork` command that opens this chat as an independent branch in another terminal. Branches have their own `.think` folder
+- `/pipeline …` — user command: runs a step-by-step recipe in the background (one fresh `pi -p` session per item, code checks every output, live board). YOUR only part: on `/pipeline new`, WRITE a recipe with the `pipeline` skill — read its SKILL.md first — then start it with the `pipeline_run` tool (AUTO mode at once; REVIEW mode only after the user's yes). Never do a run's steps yourself and never edit `pipeline-runs/`; answer questions about a run from its files (`STATUS.md`, `TODO.md`, `REPORT.md`, `logs/`)
 - `/forget <name>` — remove active knowledge
 - `/important "note"` — persistent note (saved to _purpose.md, survives compaction)
 - `/important -compact "note"` — same + force compaction after

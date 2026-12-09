@@ -35,6 +35,11 @@ done
 
 # Skill + /guide doc (edited less often, but link them too for consistency)
 ln -sfn "$PIFORGE_DIR/skills/incremental-codegen/SKILL.md" "$PI_DIR/skills/incremental-codegen/SKILL.md"
+# Pipeline skill is a whole folder → link the folder (a real copy from install.sh is removed first,
+# otherwise ln would put the link INSIDE it)
+if [ -d "$PI_DIR/skills/pipeline" ] && [ ! -L "$PI_DIR/skills/pipeline" ]; then rm -rf "$PI_DIR/skills/pipeline"; fi
+ln -sfn "$PIFORGE_DIR/skills/pipeline" "$PI_DIR/skills/pipeline"
+echo "  ~/.pi/agent/skills/pipeline → repo (run.py engine for /pipeline)"
 ln -sfn "$PIFORGE_DIR/config/piforge-self.md" "$HOME/.pi/piforge-self.md"
 
 # Global AGENTS.md — Pi loads ~/.pi/agent/AGENTS.md natively in every project

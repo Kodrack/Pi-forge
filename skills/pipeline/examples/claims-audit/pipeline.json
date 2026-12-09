@@ -1,0 +1,101 @@
+{
+  "name": "claims-audit",
+  "description": "READ EVERY FILE of a target folder looking ONLY for one PURPOSE (e.g. claims issues) → merge duplicates → verify each issue → IF real: impact → IF high: fix proposal, IF low: short note → report.",
+  "params": {
+    "TARGET": { "required": true, "help": "folder to scan, relative to the repo root, e.g. src/api" },
+    "PURPOSE": { "required": true, "help": "what to look for, in plain words, e.g. 'issues with CLAIMS (missing, trusted from the client, wrong type, not checked)'" },
+    "INCLUDE": { "default": "**/*", "help": "which files to read inside TARGET, e.g. **/*.py (binary files are always skipped)" }
+  },
+  "common_prompt": "prompts/00-common.md",
+  "max_parallel": 3,
+  "max_attempts": 3,
+  "steps": [
+    {
+      "id": "list",
+      "kind": "list",
+      "title": "LIST every file of TARGET (code, no AI) and cut it into chunks",
+      "include": ["{{TARGET}}/{{INCLUDE}}"],
+      "exclude": ["*/Migrations/*", "*/tests/*", "*Tests/*"],
+      "chunk_lines": 1500,
+      "max_files": 8
+    },
+    {
+      "id": "scan",
+      "title": "SCAN: one agent per chunk reads EVERY file, looks ONLY for the PURPOSE",
+      "prompt": "prompts/scan.md",
+      "foreach": { "glob": "list/chunks/*.md" },
+      "scan_of": "list",
+      "outputs": ["scan/{{ITEM_STEM}}.md"],
+      "verdicts": ["FOUND", "NOTHING"],
+      "max_chars": 8000,
+      "tools": ["read", "write"]
+    },
+    {
+      "id": "coverage",
+      "kind": "coverage",
+      "title": "COVERAGE: code proves every listed file was read",
+      "of": "scan",
+      "max_rounds": 3
+    },
+    {
+      "id": "dedupe",
+      "title": "DEDUPE: merge the same issue found in several chunks → one file per issue",
+      "prompt": "prompts/dedupe.md",
+      "outputs": ["dedupe/INDEX.md"],
+      "also_writes": ["issues/I-NNN.md (one per unique issue)"],
+      "requires": ["^ISSUES: \\d+\\s*$"],
+      "tools": ["read", "ls", "write"]
+    },
+    {
+      "id": "verify",
+      "title": "VERIFY: one agent per issue tries to DISPROVE it",
+      "prompt": "prompts/verify.md",
+      "foreach": { "glob": "issues/*.md" },
+      "outputs": ["verify/{{ITEM_STEM}}.md"],
+      "verdicts": ["REAL", "FALSE"],
+      "max_chars": 6000,
+      "tools": ["read", "grep", "find", "ls", "write"]
+    },
+    {
+      "id": "impact",
+      "title": "IMPACT: who can hit it and how bad (only REAL issues)",
+      "prompt": "prompts/impact.md",
+      "foreach": { "glob": "issues/*.md" },
+      "when": { "step": "verify", "verdict": ["REAL"] },
+      "outputs": ["impact/{{ITEM_STEM}}.md"],
+      "verdicts": ["HIGH", "LOW"],
+      "max_chars": 5000,
+      "tools": ["read", "grep", "find", "ls", "write"]
+    },
+    {
+      "id": "fix",
+      "title": "FIX PROPOSAL + who calls it (only HIGH impact) — proposal only, no code change",
+      "prompt": "prompts/fix.md",
+      "foreach": { "glob": "issues/*.md" },
+      "when": { "step": "impact", "verdict": ["HIGH"] },
+      "outputs": ["fix/{{ITEM_STEM}}.md"],
+      "max_chars": 6000,
+      "tools": ["read", "grep", "find", "ls", "write"]
+    },
+    {
+      "id": "note",
+      "title": "SHORT NOTE (only LOW impact)",
+      "prompt": "prompts/note.md",
+      "foreach": { "glob": "issues/*.md" },
+      "when": { "step": "impact", "verdict": ["LOW"] },
+      "outputs": ["note/{{ITEM_STEM}}.md"],
+      "max_chars": 1500,
+      "no_side_notes": true,
+      "tools": ["read", "write"]
+    },
+    {
+      "id": "report",
+      "title": "REPORT: built ONLY from the files above",
+      "prompt": "prompts/report.md",
+      "outputs": ["REPORT.md"],
+      "requires": ["^## NUMBERS"],
+      "no_side_notes": true,
+      "tools": ["read", "ls", "grep", "write"]
+    }
+  ]
+}
