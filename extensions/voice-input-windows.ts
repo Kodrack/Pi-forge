@@ -494,9 +494,26 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
   let deviceOverride: number | undefined;
   let reportedDevice = "";
 
+  // pi replaces the ctx on newSession/fork/switchSession/reload and the old one THROWS on
+  // every .ui access. Setup and recording are long async jobs that outlive a session, so
+  // every UI call goes through ui(): it prefers the newest session ctx and swallows stale
+  // errors. Without this a resumed session crashes pi with an unhandled rejection.
+  let liveCtx: ExtensionContext | undefined;
+  function ui(ctx?: ExtensionContext): any {
+    return new Proxy({}, {
+      get: (_t, prop: string) => (...args: any[]) => {
+        for (const c of [liveCtx, ctx]) {
+          if (!c) continue;
+          try { return (c.ui as any)[prop](...args); } catch {}
+        }
+        return undefined;
+      },
+    });
+  }
+
   function status(ctx: ExtensionContext, text: string, idle = true): void {
     if (idle) idleStatus = text;
-    ctx.ui.setStatus(EXT_NAME, text);
+    ui(ctx).setStatus(EXT_NAME, text);
   }
 
   // ── Background auto-setup: venv → pip → helpers → model preload ──
@@ -649,7 +666,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
     clearTimeout(okTimer);
     if (!ok) {
       killWorker();
-      ctx.ui.notify(`${EXT_NAME}: engine failed to start — see ${SETUP_LOG}`, "error");
+      ui(ctx).notify(`${EXT_NAME}: engine failed to start — see ${SETUP_LOG}`, "error");
       return undefined;
     }
     touchWorker();
@@ -658,8 +675,9 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
 
   // ── Session wiring ──
   pi.on("session_start", async (_event: any, ctx: ExtensionContext) => {
-    const prev = ctx.ui.getEditorComponent();
-    ctx.ui.setEditorComponent((tui: any, theme: any, keybindings: any) => {
+    liveCtx = ctx;
+    const prev = ui(ctx).getEditorComponent();
+    ui(ctx).setEditorComponent((tui: any, theme: any, keybindings: any) => {
       const editor = prev ? prev(tui, theme, keybindings) : new CustomEditor(tui, theme, keybindings);
       const baseHandleInput = editor.handleInput.bind(editor);
       editor.handleInput = (data: string) => {
@@ -671,7 +689,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
       };
       return editor;
     });
-    ctx.ui.notify(
+    ui(ctx).notify(
       `${EXT_NAME} active (parakeet/onnx, press ${TRIGGER_KEY} to record/stop, /stt-win-device to pick a mic)`,
       "info",
     );
@@ -686,7 +704,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
         const chosen = pickDevice(devices);
         if (chosen) {
           reportedDevice = `"${chosen.name}" (:${chosen.index}, ${chosen.api})`;
-          ctx.ui.notify(
+          ui(ctx).notify(
             `${EXT_NAME}: mic → ${reportedDevice}` +
               (isVirtual(chosen.name) ? " · WARNING: looks like a virtual device — /stt-win-device to change" : ""),
             isVirtual(chosen.name) ? "warning" : "info",
@@ -707,7 +725,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
   pi.registerCommand("stt-win", {
     description: "Voice input (Windows) status: engine, model, setup log",
     handler: async (_args: any, ctx: any) => {
-      ctx.ui.notify(
+      ui(ctx).notify(
         `${EXT_NAME}\n` +
           `  model:   ${MODEL_ID}\n` +
           `  runtime: onnxruntime ${PROVIDER || "(CPU)"}\n` +
@@ -724,18 +742,18 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
     description: "List audio inputs and choose one. Usage: /stt-win-device [<index|name substring>]",
     handler: async (args: any, ctx: any) => {
       if (!venvReady()) {
-        ctx.ui.notify(`${EXT_NAME}: setup has not finished yet — see the footer`, "warning");
+        ui(ctx).notify(`${EXT_NAME}: setup has not finished yet — see the footer`, "warning");
         return;
       }
       let devices: AudioDevice[];
       try {
         devices = await listDevices();
       } catch (err: any) {
-        ctx.ui.notify(`${EXT_NAME}: could not list inputs — ${err?.message ?? err}`, "error");
+        ui(ctx).notify(`${EXT_NAME}: could not list inputs — ${err?.message ?? err}`, "error");
         return;
       }
       if (devices.length === 0) {
-        ctx.ui.notify(`${EXT_NAME}: no input devices found`, "error");
+        ui(ctx).notify(`${EXT_NAME}: no input devices found`, "error");
         return;
       }
 
@@ -745,12 +763,12 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
         const byName = devices.find((d) => d.name.toLowerCase().includes(pick.toLowerCase()));
         const chosen = byIndex ?? byName;
         if (!chosen) {
-          ctx.ui.notify(`${EXT_NAME}: no input matches "${pick}" — run /stt-win-device to list them`, "error");
+          ui(ctx).notify(`${EXT_NAME}: no input matches "${pick}" — run /stt-win-device to list them`, "error");
           return;
         }
         deviceOverride = chosen.index;
         reportedDevice = `"${chosen.name}" (:${chosen.index}, ${chosen.api})`;
-        ctx.ui.notify(
+        ui(ctx).notify(
           `${EXT_NAME}: mic → ${reportedDevice} for this session.\n` +
             `To make it permanent, set deviceOverride via this command in each session, or edit the extension.`,
           isVirtual(chosen.name) ? "warning" : "info",
@@ -765,7 +783,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
         const def = d.default ? " [system default]" : "";
         return `${mark} ${String(d.index).padStart(3)}  ${d.name}  (${d.api}, ${d.channels}ch)${def}${tag}`;
       });
-      ctx.ui.notify(
+      ui(ctx).notify(
         `${EXT_NAME} inputs (→ = in use):\n${lines.join("\n")}\n` +
           `Choose with: /stt-win-device <index>`,
         "info",
@@ -776,7 +794,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
   // ── Record / stop ──
   async function toggle(ctx: ExtensionContext): Promise<void> {
     if (busy) {
-      ctx.ui.notify(`${EXT_NAME}: still transcribing previous recording…`, "warning");
+      ui(ctx).notify(`${EXT_NAME}: still transcribing previous recording…`, "warning");
       return;
     }
 
@@ -801,7 +819,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
           );
         }
         if (drained.textChunks === 0) {
-          ctx.ui.notify(
+          ui(ctx).notify(
             `${EXT_NAME}: transcription came back empty — ${drained.audioSegs} segment(s) recorded from ` +
               `${reportedDevice || "the default input"}, but no speech in them. Check you spoke into THAT ` +
               `device (/stt-win-device lists them), or that it is not muted.`,
@@ -809,10 +827,10 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
           );
         }
       } catch (err: any) {
-        ctx.ui.notify(`${EXT_NAME}: ${err?.message ?? err}`, "error");
+        ui(ctx).notify(`${EXT_NAME}: ${err?.message ?? err}`, "error");
       } finally {
         busy = false;
-        ctx.ui.setStatus(EXT_NAME, idleStatus || undefined);
+        ui(ctx).setStatus(EXT_NAME, idleStatus || undefined);
         try { fs.rmSync(SEG_DIR, { recursive: true, force: true }); } catch {}
       }
       return;
@@ -820,7 +838,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
 
     // First press: make sure the toolchain is there, then record.
     if (!venvReady()) {
-      ctx.ui.notify(`${EXT_NAME}: setup still running — see the footer`, "warning");
+      ui(ctx).notify(`${EXT_NAME}: setup still running — see the footer`, "warning");
       void ensureSetup(ctx);
       return;
     }
@@ -862,8 +880,8 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
           if (!recording.stopped) {
             rec = undefined;
             clearTimeout(recording.timer);
-            ctx.ui.setStatus(EXT_NAME, idleStatus || undefined);
-            ctx.ui.notify(
+            ui(ctx).setStatus(EXT_NAME, idleStatus || undefined);
+            ui(ctx).notify(
               `${EXT_NAME}: recorder died (code ${code}): ${sawError || stderrTail.slice(-300) || "no output"}`,
               "error",
             );
@@ -906,8 +924,8 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
             touchWorker();
             if (text) {
               result.textChunks++;
-              const existing = ctx.ui.getEditorText();
-              ctx.ui.setEditorText(existing ? `${existing.replace(/\s+$/, "")} ${text}` : text);
+              const existing = ui(ctx).getEditorText();
+              ui(ctx).setEditorText(existing ? `${existing.replace(/\s+$/, "")} ${text}` : text);
               if (rec === recording) {
                 status(
                   ctx,
@@ -920,7 +938,7 @@ export default function voiceInputWindows(pi: ExtensionAPI) {
         } catch (err: any) {
           // Notify once and stop draining — later chunks would hit the same
           // failure and spam identical errors.
-          ctx.ui.notify(`${EXT_NAME}: ${err?.message ?? err}`, "error");
+          ui(ctx).notify(`${EXT_NAME}: ${err?.message ?? err}`, "error");
           break;
         } finally {
           try { fs.unlinkSync(cur); } catch {}
