@@ -271,6 +271,23 @@ Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for ac
 
 On first run the section is created from the current `models.json` (addresses and the contexts already there), so nothing changes until you change it; with no local server configured at all, the wizard starts by itself. Server unreachable → the last known models are kept and the warning points to `/llm setup`. Contexts are saved per machine, so a new address asks again. A generic OpenAI server that reports its context (vLLM, llama-server) is not asked. Background pi runs (research, distill…) never get asked: they use the saved context or 32k.
 
+### Web-page vision (`look_at_page`)
+
+| Extension | What it does | Default |
+|---|---|---|
+| `web-look.ts` | `look_at_page` tool — opens a URL in a **headless** Chromium (no window, ever) and returns a screenshot the model can see plus title, final URL, HTTP status, console errors/uncaught exceptions, failed requests (network errors and HTTP ≥ 400) and the visible text. Works on public sites and local dev servers (`localhost:1111/...`). `/look <url> [mobile]` asks pi to do it | **off** — `/piforge enable web-look`, then `/reload` |
+
+```
+/look localhost:1111/module-workshop-v3          # desktop 1366×900
+/look example.com mobile                          # mobile 390×844
+```
+
+While enabled, the extension also appends a short "Seeing web pages" section to the system prompt — like an AGENTS.md section added on the fly: look when the user asks instead of guessing from the code, verify your own front-end changes on the running dev server once the change is done (URL from the project's docs / launch settings, else ask once), read errors before judging the picture, say so when a page shows a login screen. Disabled = no tool, no `/look`, no section.
+
+Tool parameters: `url`, `viewport` (`desktop` | `mobile`), `full_page` (cut at 4000 px), `wait_for` (CSS selector for late content), `timeout_s`. One call = one fresh page load: no clicks, no login (pages behind Auth0 show the login screen).
+
+The screenshot only reaches models whose `models.json` entry has `"input": ["text", "image"]` (`/llm setup` sets it from LM Studio's vision flag); other models get the text, errors and failed requests only. Dependency: `playwright-core` (pinned to the version matching the installed headless Chromium) is installed once into `~/.pi/web-look/` in the background at the first session start; the headless Chromium is reused from `%LOCALAPPDATA%\ms-playwright` (or `~/.cache/ms-playwright`) and downloaded only if missing. The browser is closed after every call.
+
 ### Session isolation (per-session `.think/`)
 
 | Extension | What it does | Default |
@@ -316,7 +333,7 @@ Like a git commit: every paste opens a **new** branch starting from that exact p
 | `hints.ts` | One fixed, dim line under the prompt box with the main commands | on |
 
 ```
- /branch fork this chat · /research deep web search · /ask deep code search · /llm local model setup · ctrl+c clear input
+ /branch fork this chat · /research deep web search · /ask deep code search · /llm local model setup · /look see a web page · ctrl+c clear input
 ```
 
 Set once per session (no timers, no LLM calls), shown between the prompt box and pi's footer (the voice-input `è` status stays below it). Entries of disabled or missing extensions are left out.
@@ -709,6 +726,7 @@ piforge/
 │   ├── pipeline.ts                    ← /pipeline: run step-by-step pipelines in the background + live board
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
 │   ├── llm-setup.ts                   ← /llm: LM Studio / OpenAI server address, model discovery, context per model
+│   ├── web-look.ts                    ← look_at_page tool + /look: headless screenshot, console errors, failed requests
 │   └── queue.ts                       ← /q "message" — post-completion task queue
 ├── knowledge/                          ← copy to your project's knowledge/ folder
 │   ├── svelte5-gotchas.md              ← Svelte 5 runes failure patterns
