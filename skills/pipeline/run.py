@@ -45,6 +45,14 @@ import sys
 import threading
 import time
 
+# WINDOWS: A PIPED / REDIRECTED STDOUT IS cp1252 THERE, AND THE ENGINE RUNS WITH python -I, WHICH IGNORES
+# PYTHONIOENCODING / PYTHONUTF8 → THE FIRST ▶ OR 🚀 KILLED IT BEFORE ANY AGENT STARTED. FORCE UTF-8 HERE.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 KINDS = ("agent", "list", "coverage")
 CODE_KINDS = ("list", "coverage")
