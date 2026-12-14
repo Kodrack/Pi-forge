@@ -326,6 +326,20 @@ cd "C:\path\to\project"; pi --fork "C:\Users\you\.pi\agent\branch-snapshots\2026
 
 Like a git commit: every paste opens a **new** branch starting from that exact point, even if the original chat has moved on since. The original chat is never touched; branch from a branch as often as you like. Branches are normal pi sessions (listed in `/resume`), each with its own `.think` folder. The command works in PowerShell, Git Bash and zsh.
 
+### Bookmarks (`/bookmark`, `/chats`)
+
+| Extension | What it does | Default |
+|---|---|---|
+| `bookmarks.ts` | `/bookmark` ⭐ pins this chat (and names it); `/chats` opens a picker with the bookmarked chats first | on |
+
+```
+/bookmark                ⭐ bookmark this chat — asks for a name if it has none; run again to remove it
+/bookmark Tab QA         ⭐ bookmark it and name it "Tab QA" in one go
+/chats                   ⭐ bookmarked chats of this project (newest first), then the 25 most recent → Enter opens it
+```
+
+The name is pi's own session name, so it also shows in `/resume` (Ctrl+N there = named chats only). The ⭐ list is `~/.pi/bookmarks.json`; bookmarks of deleted chats are dropped automatically. A resumed chat comes back with its own `.think` folder (session-manager). Pi's built-in `/resume` cannot be re-ordered by an extension, hence the separate `/chats`.
+
 ### Command hints
 
 | Extension | What it does | Default |
@@ -722,6 +736,7 @@ piforge/
 │   ├── purpose-anchor.ts              ← anti-drift: re-injects purpose after compaction
 │   ├── session-manager.ts             ← per-session .think/ folder (.think-sessions/<id>/.think), path redirect
 │   ├── branch.ts                      ← /branch: fork this chat into another terminal (pi --fork of a snapshot)
+│   ├── bookmarks.ts                   ← /bookmark ⭐ pin + name a chat; /chats: picker, bookmarked chats first
 │   ├── hints.ts                       ← fixed command-hint line under the prompt box
 │   ├── pipeline.ts                    ← /pipeline: run step-by-step pipelines in the background + live board
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
