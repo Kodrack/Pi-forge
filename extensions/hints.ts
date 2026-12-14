@@ -2,7 +2,7 @@
 // One fixed, dim line right under the prompt box (above pi's footer and the
 // voice-input "è" status) listing the PiForge commands you can use:
 //
-//   /branch fork this chat · /research deep web search · /ask deep code search · /llm local model setup · /look see a web page · ctrl+c clear input
+//   /branch fork this chat · /research deep web search · /ask deep code search · /llm local model setup · /look see a web page · shift+tab toggle thinking · ctrl+c clear input
 //   (command normal-dim, description dimmer)
 //
 // Set once per session (start, /reload, session switch), never animated or redrawn
@@ -22,10 +22,12 @@ const EXTENSIONS_DIR = path.join(os.homedir(), ".pi", "agent", "extensions");
 // [EXTENSION THAT PROVIDES IT (NULL = PI BUILT-IN, ALWAYS SHOWN), COMMAND OR KEY, SHORT DESCRIPTION (SHOWN DIMMER)]
 const HINTS: [string | null, string, string][] = [
   ["branch", "/branch", "fork this chat"],
+  ["bookmarks", "/chats", "bookmarked chats"],
   ["deep-research", "/research", "deep web search"],
   ["code-research", "/ask", "deep code search"],
   ["llm-setup", "/llm", "local model setup"],
   ["web-look", "/look", "see a web page"],
+  [null, "shift+tab", "toggle thinking"],
   [null, "ctrl+c", "clear input"],
 ];
 
