@@ -5,6 +5,7 @@
 //
 // Commands:
 //   /piforge                          — extension toggles + current status
+//   /piforge update                   — pull the repo, install what is new, reload
 //   /piforge enable <name>            — enable an extension
 //   /piforge disable <name>           — disable an extension
 //   /piforge limits                   — every tunable limit: active value, default
@@ -17,6 +18,7 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { execFile } from "child_process";
 
 const CONFIG_PATH = path.join(os.homedir(), ".pi", "piforge.json");
 
@@ -125,8 +127,162 @@ function limitsReport(config: PiforgeConfig): string {
   );
 }
 
+// ---------- UPDATE ----------
+// /piforge update: fast-forward the repo to its GitHub version, then re-run the
+// installer this machine was set up with (dev-link.sh = symlinks, install.sh =
+// copies). `git pull` alone never installs NEW extensions; this does.
+
+const EXTENSIONS_DIR = path.join(os.homedir(), ".pi", "agent", "extensions");
+const PROMPTS_DIR = path.join(os.homedir(), ".pi", "agent", "prompts");
+const REPO_POINTER = path.join(os.homedir(), ".pi", "piforge-repo"); // written by install.sh / dev-link.sh
+const GIT_TIMEOUT_MS = 60_000;
+const INSTALL_TIMEOUT_MS = 120_000;
+
+type Install = { repo: string; linked: boolean };
+
+function run(cmd: string, args: string[], cwd: string, timeout: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" }; // never wait for a password inside pi
+    const child = execFile(cmd, args, { cwd, timeout, env, windowsHide: true }, (err, stdout, stderr) =>
+      err ? reject(new Error((stderr || stdout || err.message).trim().slice(-600))) : resolve(stdout.trim()),
+    );
+    child.stdin?.end();
+  });
+}
+
+// A linked manager points straight at the repo; a copied one needs the pointer file.
+function findInstall(): Install | undefined {
+  const isRepo = (dir: string) => fs.existsSync(path.join(dir, ".git")) && fs.existsSync(path.join(dir, "dev-link.sh"));
+  const installed = path.join(EXTENSIONS_DIR, "piforge-manager.ts");
+  try {
+    if (fs.lstatSync(installed).isSymbolicLink()) {
+      const repo = path.dirname(path.dirname(fs.realpathSync(installed)));
+      if (isRepo(repo)) return { repo, linked: true };
+    }
+  } catch {}
+  try {
+    const repo = fs.readFileSync(REPO_POINTER, "utf-8").trim();
+    if (isRepo(repo)) return { repo, linked: false };
+  } catch {}
+  return undefined;
+}
+
+// On Windows a bare "bash" can be WSL; use the one that ships with git.
+async function findBash(repo: string): Promise<string> {
+  if (process.platform !== "win32") return "bash";
+  const gitBash = path.resolve(await run("git", ["--exec-path"], repo, GIT_TIMEOUT_MS), "../../../bin/bash.exe");
+  return fs.existsSync(gitBash) ? gitBash : "bash";
+}
+
+function exists(file: string): boolean {
+  return fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+}
+
+function newExtensions(repo: string): string[] {
+  return fs
+    .readdirSync(path.join(repo, "extensions"))
+    .filter((f) => f.endsWith(".ts") && !exists(path.join(EXTENSIONS_DIR, f)))
+    .map((f) => f.slice(0, -3));
+}
+
+// New extensions that the repo ships as off start off here too. Extensions already
+// installed are never touched, so the user's own on/off choices stay as they are.
+function switchOffByDefault(repo: string, added: string[]): string[] {
+  const template = JSON.parse(fs.readFileSync(path.join(repo, "config", "piforge.json"), "utf-8"));
+  const off = added.filter((name) => (template.disabled ?? []).includes(name));
+  if (off.length === 0) return off;
+  if (fs.existsSync(CONFIG_PATH)) JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8")); // broken file: throw, don't overwrite
+  const config = readConfig();
+  config.disabled = [...new Set([...config.disabled, ...off])];
+  writeConfig(config);
+  return off;
+}
+
+// Remove links whose repo file is gone. Links to anywhere else are the user's own.
+function removeDeadLinks(repo: string): string[] {
+  const removed: string[] = [];
+  for (const [dir, source] of [[EXTENSIONS_DIR, "extensions"], [PROMPTS_DIR, "prompts"]]) {
+    const repoDir = path.join(repo, source);
+    if (!fs.existsSync(dir) || !fs.existsSync(repoDir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      const link = path.join(dir, name);
+      if (!fs.lstatSync(link).isSymbolicLink() || fs.existsSync(link)) continue;
+      const targetDir = path.dirname(path.resolve(dir, fs.readlinkSync(link)));
+      if (!fs.existsSync(targetDir)) continue;
+      if (fs.realpathSync.native(targetDir) !== fs.realpathSync.native(repoDir)) continue;
+      fs.unlinkSync(link);
+      removed.push(name);
+    }
+  }
+  return removed;
+}
+
+// Same for copies: drop files the update deleted from the repo, unless edited here.
+async function removeDeletedCopies(repo: string, before: string, after: string): Promise<string[]> {
+  if (before === after) return [];
+  const range = ["diff", "--name-only", "--no-renames", "--diff-filter=D", before, after, "--", "extensions", "prompts"];
+  const deleted = (await run("git", range, repo, GIT_TIMEOUT_MS)).split("\n").filter(Boolean);
+  const removed: string[] = [];
+  for (const file of deleted) {
+    const copy = path.join(os.homedir(), ".pi", "agent", file);
+    if (!exists(copy) || !fs.lstatSync(copy).isFile()) continue;
+    const shipped = await run("git", ["show", `${before}:${file}`], repo, GIT_TIMEOUT_MS);
+    if (fs.readFileSync(copy, "utf-8").trim() !== shipped) continue;
+    fs.unlinkSync(copy);
+    removed.push(path.basename(file));
+  }
+  return removed;
+}
+
+// Returns the report to show. Throws with a user-readable message when it must stop.
+async function updatePiforge(progress: (msg: string) => void): Promise<string> {
+  const install = findInstall();
+  if (!install) {
+    throw new Error("can't find the Pi-forge repo. Run `bash install.sh` (or dev-link.sh) from it once, then /piforge update works");
+  }
+  const { repo, linked } = install;
+  const git = (...args: string[]) => run("git", args, repo, GIT_TIMEOUT_MS);
+
+  progress("checking GitHub…");
+  const upstream = await git("rev-parse", "--abbrev-ref", "@{u}").catch(() => {
+    throw new Error(`the current branch in ${repo} does not follow a GitHub branch — switch to main first`);
+  });
+  await git("fetch", "--quiet");
+  const before = await git("rev-parse", "HEAD");
+  // Fast-forward only: git refuses, and changes nothing, if local edits or commits are in the way.
+  await git("-c", "merge.autoStash=false", "merge", "--ff-only", "--quiet", "@{u}").catch((e: Error) => {
+    throw new Error(`git could not update ${repo}; nothing was changed:\n${e.message}`);
+  });
+  const after = await git("rev-parse", "HEAD");
+  const commits = (await git("log", "--no-merges", "--format=%s", `${before}..${after}`)).split("\n").filter(Boolean);
+
+  progress("installing…");
+  const added = newExtensions(repo);
+  const off = switchOffByDefault(repo, added);
+  const script = linked ? ["dev-link.sh"] : ["install.sh", "--update"];
+  await run(await findBash(repo), script, repo, INSTALL_TIMEOUT_MS).catch((e: Error) => {
+    throw new Error(`the repo is up to date, but ${script[0]} failed — fix this, then run /piforge update again:\n${e.message}`);
+  });
+  const removed = linked ? removeDeadLinks(repo) : await removeDeletedCopies(repo, before, after);
+
+  const on = added.filter((name) => !off.includes(name));
+  const lines = [
+    before === after ? `piforge: already up to date with ${upstream}` : `piforge: updated from ${upstream} (${before.slice(0, 7)} → ${after.slice(0, 7)})`,
+    ...commits.slice(0, 8).map((subject) => `  • ${subject}`),
+  ];
+  if (commits.length > 8) lines.push(`  … +${commits.length - 8} more`);
+  if (on.length) lines.push(`  new: ${on.join(", ")}`);
+  if (off.length) lines.push(`  new, off by default: ${off.join(", ")} (/piforge enable <name>, then /reload)`);
+  if (removed.length) lines.push(`  removed: ${removed.join(", ")}`);
+  return lines.join("\n");
+}
+
+// Reloading redraws the chat and drops notices, so the report waits here and the
+// freshly loaded manager shows it on session_start.
+const pending = globalThis as { __piforgeUpdateReport?: string };
+
 const USAGE =
-  "usage: /piforge | /piforge enable|disable <name> | /piforge limits | " +
+  "usage: /piforge | /piforge update | /piforge enable|disable <name> | /piforge limits | " +
   "/piforge set <ext>.<key> <value> | /piforge reset <ext>.<key>|<ext>|all";
 
 function isDisabled(name: string): boolean {
@@ -135,6 +291,10 @@ function isDisabled(name: string): boolean {
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
+    if (pending.__piforgeUpdateReport) {
+      ctx.ui.notify(pending.__piforgeUpdateReport, "info");
+      pending.__piforgeUpdateReport = undefined;
+    }
     const config = readConfig();
     if (config.disabled.length > 0) {
       ctx.ui.notify(`piforge: disabled → ${config.disabled.join(", ")} (use /piforge to manage)`, "info");
@@ -142,7 +302,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("piforge", {
-    description: "PiForge settings for this machine: extension toggles and limits (/piforge limits|set|reset)",
+    description: "PiForge settings for this machine: extension toggles and limits (/piforge limits|set|reset), /piforge update",
     handler: async (args, ctx) => {
       const parts = (args ?? "").trim().split(/\s+/);
       const action = parts[0];
@@ -161,6 +321,23 @@ export default function (pi: ExtensionAPI) {
             `\nlimits: ${overridden ? `${overridden} overridden on this machine` : "all defaults"} — /piforge limits`,
           "info"
         );
+        return;
+      }
+
+      if (action === "update") {
+        if (!ctx.isIdle()) {
+          ctx.ui.notify("piforge: pi is still working — run /piforge update when it has finished", "warning");
+          return;
+        }
+        try {
+          pending.__piforgeUpdateReport = await updatePiforge((msg) => ctx.ui.setStatus("piforge-update", `piforge: ${msg}`));
+        } catch (e: any) {
+          ctx.ui.notify(`piforge update stopped: ${e?.message ?? e}`, "warning");
+          return;
+        } finally {
+          ctx.ui.setStatus("piforge-update", undefined);
+        }
+        await ctx.reload();
         return;
       }
 

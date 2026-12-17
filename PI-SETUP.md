@@ -985,7 +985,7 @@ Then `/reload` or start fresh session. Adds one turn of latency per planning pha
 
 ## 16. Install piforge-manager extension (toggle system)
 
-`piforge-manager.ts` provides the `/piforge` command for listing and toggling extensions. It reads/writes `~/.pi/piforge.json` — this machine's PiForge settings: the `disabled` toggles plus other sections such as `limits` (see the incremental-guard *Tuning* section). Toggling rewrites only `disabled` and keeps every other section. `install.sh` creates the file only if it doesn't exist yet, so reinstalling never resets your toggles or limits.
+`piforge-manager.ts` provides the `/piforge` command for listing and toggling extensions. It reads/writes `~/.pi/piforge.json` — this machine's PiForge settings: the `disabled` toggles plus other sections such as `limits` (see the incremental-guard *Tuning* section). Toggling rewrites only `disabled` and keeps every other section. `install.sh` creates the file only if it doesn't exist yet, so reinstalling never resets your toggles or limits. It also updates PiForge itself: see *Updating* below.
 
 **File: `~/.pi/agent/extensions/piforge-manager.ts`**
 
@@ -996,7 +996,7 @@ cp $(pwd)/extensions/piforge-manager.ts ~/.pi/agent/extensions/
 ### Config file
 
 ```bash
-# Create ~/.pi/piforge.json (plan-clarify + loop-guard disabled by default)
+# Create ~/.pi/piforge.json (example: two extensions switched off)
 cat > ~/.pi/piforge.json << 'EOF'
 {
   "disabled": ["knowledge-injector", "plan-clarify"]
@@ -1004,7 +1004,7 @@ cat > ~/.pi/piforge.json << 'EOF'
 EOF
 ```
 
-Or copy from PiForge:
+Or copy the shipped defaults from PiForge:
 
 ```bash
 cp $(pwd)/config/piforge.json ~/.pi/piforge.json
@@ -1014,6 +1014,7 @@ cp $(pwd)/config/piforge.json ~/.pi/piforge.json
 
 ```
 /piforge                        — show all toggleable extensions + current status
+/piforge update                      — pull the repo, install what is new, reload
 /piforge enable knowledge-injector   — enable on this machine
 /piforge disable first-prompt        — disable on this machine
 /piforge limits                      — every tunable limit: active value + default
@@ -1021,7 +1022,23 @@ cp $(pwd)/config/piforge.json ~/.pi/piforge.json
 /piforge reset incremental-guard.maxLinesPerWrite     — back to default (or: reset incremental-guard | reset all)
 ```
 
-Changes take effect next session, or immediately after `/reload`.
+Changes take effect next session, or immediately after `/reload` (`/piforge update` reloads by itself).
+
+### Updating (`/piforge update`)
+
+A plain `git pull` refreshes the files that are already installed as links, but never installs NEW extensions: their command is simply missing in pi. `/piforge update` does the whole job:
+
+1. **Pull** — fast-forwards the repo's current branch to its GitHub version. If local edits or commits are in the way it stops and changes nothing; edits in files the update doesn't touch are kept.
+2. **Install** — re-runs the script this machine was set up with: `dev-link.sh` (symlinks) or `install.sh --update` (copies, asks nothing, keeps `models.json` / `settings.json`).
+3. **Off stays off** — new extensions listed in `config/piforge.json` → `disabled` are added to this machine's `disabled` list. Existing toggles and limits are not touched.
+4. **Clean up** — removes extensions and prompts the repo no longer has. Your own files and links, and installed copies you edited, are kept.
+5. **Reload** — then shows the commits pulled and what was added or removed.
+
+It refuses to start while pi is working. If nothing new is on GitHub it still installs anything missing, so it also repairs a setup where only `git pull` was run.
+
+The repo is found through the symlinks, or through `~/.pi/piforge-repo` (one line with its path, written by both scripts). Moved the repo? Run `install.sh` or `dev-link.sh` from the new place once. A machine installed before this command existed needs `git pull` + its script once, too.
+
+Upgrading pi itself is separate: `npm i -g @mariozechner/pi-coding-agent`, then `/piforge update` to re-apply the context-loader patch.
 
 ### Toggleable extensions
 
@@ -1241,6 +1258,7 @@ Three real-world prompts tested after full stack was operational:
 | `/distill [path]` | Crawl a codebase and build `.think/distill/` knowledge base |
 | `/distill --resume` | Resume an interrupted distillation from the last unchecked entry |
 | `/piforge` | Show all toggleable extensions + enabled/disabled status |
+| `/piforge update` | Pull the PiForge repo, install what is new, remove what is gone, reload |
 | `/piforge enable <name>` | Enable an extension (takes effect next session or after `/reload`) |
 | `/piforge disable <name>` | Disable an extension |
 | `/piforge limits` | List every tunable limit with its active value and default |
@@ -1308,6 +1326,23 @@ LM Studio's chat template might be mis-configured for tool calling. In LM Studio
 **Pi doesn't see updates to `models.json` / `settings.json`**
 Most settings are picked up live. For a clean reload, just exit Pi and run `pi` again, or use `/reload` inside Pi.
 
+**A command from the README is missing in pi** (e.g. `/look`)
+Either the extension was never installed (a `git pull` alone doesn't install new files) → `/piforge update`; or it is switched off → `/piforge` shows the status, `/piforge enable <name>` then `/reload`.
+
+**`/piforge update stopped: git could not update …`**
+Git's own message follows and nothing was changed. Local edits in the way: commit or stash them in the repo. Local commits that GitHub doesn't have, while GitHub has new ones: merge or rebase by hand, then run it again.
+
+**First `/look` hangs on "downloading the headless Chromium"**
+Seen on macOS with Node 26 and the pinned Playwright 1.58: the download reaches 100%, then Playwright's unzip step never ends and web-look gives up after 10 minutes. Unpack the finished download by hand (macOS):
+```bash
+ZIP=$(ls -t "$TMPDIR"playwright-download-*/playwright-download-chromium-headless-shell-*.zip | head -1)
+DIR=~/Library/Caches/ms-playwright/chromium_headless_shell-1208   # 1208 = the build Playwright 1.58 expects
+unzip -tq "$ZIP" && unzip -oq "$ZIP" -d "$DIR" && touch "$DIR/INSTALLATION_COMPLETE"
+```
+
+**`/look` describes the page without seeing it**
+The model's `models.json` entry needs `"input": ["text", "image"]`, and the model must support images in LM Studio. Text-only models get the text, errors and failed requests, no screenshot.
+
 **Context still fills up too fast**
 Lower `compaction.keepRecentTokens` to e.g. 16000, or run `/clear` between unrelated tasks.
 
@@ -1345,7 +1380,8 @@ On a fresh machine, in order:
 - [ ] `~/.pi/agent/extensions/pipeline.ts` created + `~/.pi/agent/skills/pipeline/` folder (SKILL.md, run.py, SCHEMA.md, templates/, examples/) + python 3 on PATH
 - [ ] `~/.pi/agent/extensions/loop-guard.ts` created
 - [ ] `~/.pi/agent/extensions/queue.ts` created
-- [ ] `~/.pi/piforge.json` created (`{ "disabled": ["plan-clarify", "explore", "distill-awareness", "loop-guard"] }`)
+- [ ] `~/.pi/piforge.json` created (copy of `config/piforge.json`)
+- [ ] `~/.pi/piforge-repo` created by `install.sh` / `dev-link.sh` (needed by `/piforge update`)
 - [ ] `~/.pi/piforge-self.md` installed (PiForge guide for `/guide` command)
 - [ ] Project `knowledge/` folder created with relevant gotchas files
 - [ ] `pi --list-models` shows the LM Studio models
@@ -1359,7 +1395,8 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
 
 ```
 ~/.pi/
-├── piforge.json                        ← extension toggles
+├── piforge.json                        ← extension toggles + limits
+├── piforge-repo                        ← path of the repo, for /piforge update
 ├── knowledge/
 │   ├── svelte5-gotchas.md
 │   ├── astro-gotchas.md
@@ -1384,7 +1421,7 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
         ├── first-prompt.ts             ← injects planning instruction into first prompt
         ├── knowledge-injector.ts       ← pi subprocess selects project-local knowledge files
         ├── plan-clarify.ts             ← asks clarifying questions after _plan.md (off by default)
-        ├── piforge-manager.ts          ← /piforge toggle command
+        ├── piforge-manager.ts          ← /piforge: toggles, limits, update
         ├── session-manager.ts          ← per-session .think/ folder + path redirect
         ├── branch.ts                   ← /branch: fork this chat into another terminal
         ├── hints.ts                    ← fixed command-hint line under the prompt box
@@ -1393,7 +1430,7 @@ That's the whole setup. No shell-level env vars, no proxies — just these files
         └── queue.ts                    ← /q post-completion task queue
 ```
 
-All extension source files live in `piforge/extensions/`. To update an extension: edit the file there, then copy it to `~/.pi/agent/extensions/` and run `/reload` inside Pi. Or re-run `bash install.sh` to reinstall everything.
+All extension source files live in `piforge/extensions/`. To get the latest version from GitHub: `/piforge update`. To change an extension yourself: edit the file there, then copy it to `~/.pi/agent/extensions/` and run `/reload` inside Pi (with `dev-link.sh` the copy step is not needed), or re-run `bash install.sh` to reinstall everything.
 
 ---
 

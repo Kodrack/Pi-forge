@@ -2,11 +2,14 @@
 # PiForge installer
 # Sets up the full Pi coding-agent enforcement stack for local LLMs.
 # Run from the piforge/ directory: bash install.sh
+#   --update   ask nothing, keep models.json / settings.json (used by /piforge update)
 
 set -e
 
 PIFORGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PI_DIR="$HOME/.pi/agent"
+UPDATE_ONLY=false
+if [ "${1:-}" = "--update" ]; then UPDATE_ONLY=true; fi
 
 echo ""
 echo "╔══════════════════════════════════════╗"
@@ -28,6 +31,9 @@ mkdir -p "$PI_DIR/extensions"
 mkdir -p "$PI_DIR/skills/incremental-codegen"
 mkdir -p "$PI_DIR/prompts"
 echo "✓ ~/.pi/agent directories ready"
+
+# Where this repo is, so /piforge update can find it (pwd -W = Windows path in Git Bash)
+(cd "$PIFORGE_DIR" && { pwd -W 2>/dev/null || pwd; }) > "$HOME/.pi/piforge-repo"
 
 # ---------- 2b. Keep machine tuning across the update ----------
 # Limits used to be tuned by editing the installed incremental-guard.ts; the copy
@@ -97,7 +103,9 @@ fi
 for file in models.json settings.json; do
   src="$PIFORGE_DIR/config/$file"
   dst="$PI_DIR/$file"
-  if [ -f "$dst" ]; then
+  if [ -f "$dst" ] && $UPDATE_ONLY; then
+    echo "  $file kept"
+  elif [ -f "$dst" ]; then
     read -r -p "  $file already exists — overwrite? [y/N] " answer
     if [[ "$answer" =~ ^[Yy]$ ]]; then
       cp "$src" "$dst"

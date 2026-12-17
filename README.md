@@ -26,12 +26,12 @@ Tested with `qwen3.6-35b-a3b` at **Q2_K_XL quantization** via LM Studio on macOS
 | `response-guard.ts` | Backstop for verbose no-tool-call responses (>20000 chars). In practice superseded by thinking-guard's 4000-char mid-stream abort — only matters when thinking-guard is disabled (see header comments in the file) | on |
 | `web-search.ts` | Web search with sub-pi synthesis. Searches DuckDuckGo, fetches pages, synthesizes via isolated sub-pi — main context only sees final summary. `web_search()` tool + `/web-search` command | on |
 | `execution-guard.ts` | Blocks `Status: complete` in `_state.md` while code files were modified but nothing was executed since — untested code cannot be declared done. Any execution releases the latch; gives up after 2 blocks. Built for unattended runs (`pi -p`, `/q` queues) | **off** |
-| `done-nudge.ts` | The mirror image: after 3 consecutive executions with zero source changes in between, steers once — "your checks pass and nothing is changing; mark `_state.md` complete and stop". Kills the perfect-solution-but-can't-conclude overrun | on |
+| `done-nudge.ts` | The mirror image: after 3 consecutive executions with zero source changes in between, steers once — "your checks pass and nothing is changing; mark `_state.md` complete and stop". Kills the perfect-solution-but-can't-conclude overrun | **off** |
 | `acceptance-guard.ts` | Makes "done" a harness verdict. The model must supply `.think/_acceptance.sh` (exits 0 only if the task is done); on `Status: complete` **the extension runs it** and the exit code decides — nonzero blocks the write and feeds back the real output. Rejects a test that passes before any code exists (a no-op test). Gives up after 3 blocks and hands back unverified. Supersedes `execution-guard` | on |
 
 These are **hard** — the model cannot bypass them. `incremental-guard`, `knowledge-injector`, `execution-guard`, `acceptance-guard`, and `loop-guard` physically reject tool calls. The others inject steering messages before the next LLM call.
 
-`plan-clarify`, `loop-guard`, and `execution-guard` are **disabled by default** — enable per session with `/piforge enable <name>`. Use `/piforge` to see status.
+`plan-clarify`, `explore`, `distill-awareness`, `loop-guard`, `execution-guard`, `completion-guard`, `done-nudge`, `queue` and `web-look` are **disabled by default** on a fresh install (the list is `config/piforge.json`) — enable on this machine with `/piforge enable <name>`, then `/reload`. Use `/piforge` to see status.
 
 | `progress-checkpoint.ts` | Catches the *opposite* failure to all of the above: a session that never declares anything. At turn 30, then every 20, if **no file outside `.think/` has changed** since the last check, steers a forced choice — write `Status: complete` (acceptance-guard then verifies it) or write the ONE next action and do it; prose is rejected, the answer must be a tool call. A session that keeps changing files never sees one. Full instructions once, then a 284-char reminder, exponential backoff, and after 2 ignored checkpoints it stops steering and tells **you** instead | on |
 
@@ -286,7 +286,7 @@ While enabled, the extension also appends a short "Seeing web pages" section to 
 
 Tool parameters: `url`, `viewport` (`desktop` | `mobile`), `full_page` (cut at 4000 px), `wait_for` (CSS selector for late content), `timeout_s`. One call = one fresh page load: no clicks, no login (pages behind Auth0 show the login screen).
 
-The screenshot only reaches models whose `models.json` entry has `"input": ["text", "image"]` (`/llm setup` sets it from LM Studio's vision flag); other models get the text, errors and failed requests only. Dependency: `playwright-core` (pinned to the version matching the installed headless Chromium) is installed once into `~/.pi/web-look/` in the background at the first session start; the headless Chromium is reused from `%LOCALAPPDATA%\ms-playwright` (or `~/.cache/ms-playwright`) and downloaded only if missing. The browser is closed after every call.
+The screenshot only reaches models whose `models.json` entry has `"input": ["text", "image"]` (`/llm setup` sets it from LM Studio's vision flag); other models get the text, errors and failed requests only. Dependency: `playwright-core` (pinned to the version matching the installed headless Chromium) is installed once into `~/.pi/web-look/` in the background at the first session start; the headless Chromium is reused from Playwright's cache (`%LOCALAPPDATA%\ms-playwright` on Windows, `~/Library/Caches/ms-playwright` on macOS, `~/.cache/ms-playwright` on Linux) and downloaded only if missing. The browser is closed after every call. First `/look` stuck on "downloading the headless Chromium"? See Troubleshooting in [PI-SETUP.md](./PI-SETUP.md#22-troubleshooting).
 
 ### Session isolation (per-session `.think/`)
 
@@ -478,7 +478,7 @@ Any valid tool call resets the malformed counter. The key insight: each failed a
 
 | Extension | What it does | Default |
 |---|---|---|
-| `queue.ts` | `/q "message"` queues work for after Pi finishes — delivered as a fresh turn, not a steer | on |
+| `queue.ts` | `/q "message"` queues work for after Pi finishes — delivered as a fresh turn, not a steer | **off** |
 
 Queue messages while Pi is working. Each item is delivered one at a time after Pi completes a turn — Pi fully finishes one queued task before starting the next. No context pollution: queued messages don't exist in context until Pi is idle.
 
@@ -585,13 +585,14 @@ Machine-specific tuning lives in `~/.pi/piforge.json`, never in the repo. The re
 
 ```
 /piforge                                             # extension toggles + whether any limits are overridden
+/piforge update                                      # pull the repo, install what is new, reload
 /piforge enable|disable <name>                       # switch an extension on/off on this machine
 /piforge limits                                      # every tunable limit: active value + default
 /piforge set incremental-guard.maxLinesPerWrite 200  # override a limit on this machine
 /piforge reset incremental-guard.maxLinesPerWrite    # back to default (also: reset incremental-guard | reset all)
 ```
 
-Every one of these writes `~/.pi/piforge.json` and nothing else — never the extension code. Changes apply on `/reload`. Values are validated before anything is saved (positive whole numbers; setting a limit to its default removes the override instead of pinning it). Editing the file by hand works too.
+Except for `update`, every one of these writes `~/.pi/piforge.json` and nothing else — never the extension code. Changes apply on `/reload`. Values are validated before anything is saved (positive whole numbers; setting a limit to its default removes the override instead of pinning it). Editing the file by hand works too.
 
 - `disabled` — extensions switched off on this machine (same list `/piforge` shows).
 - `limits.incremental-guard` — overrides the guard's shipped defaults. Keys: `maxLinesPerWrite` (default 100), `maxCharsPerWrite` (6000), `maxLinesPerEdit` (60), `maxCharsPerEdit` (3000), `maxLinesPerBash` (100), `maxCharsPerBash` (6000). Omitted keys keep their default; values must be positive integers. Read at session start, so `/reload` applies a change. The startup banner lists active overrides, and any key it had to ignore (typo, wrong type) is named in a warning.
@@ -599,6 +600,10 @@ Every one of these writes `~/.pi/piforge.json` and nothing else — never the ex
 Models and the LM Studio host are machine-local too, but they belong to Pi itself: `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` (`install.sh` asks before overwriting those).
 
 ### Updating PiForge
+
+From inside pi: **`/piforge update`**. It fast-forwards the repo, re-runs the installer this machine was set up with (`dev-link.sh` or `install.sh --update`, which asks nothing), removes extensions the repo no longer has, and reloads. If your local edits or commits are in the way it stops and changes nothing. New extensions that ship off by default start off.
+
+A machine installed before this command existed needs the manual way once:
 
 ```bash
 cd piforge && git pull
@@ -608,7 +613,7 @@ bash install.sh        # or: bash dev-link.sh if you work on PiForge itself
 Then `/reload` (or restart `pi`). What an update touches, and what it never does:
 
 - **Replaced:** the extensions, the skill, the global `AGENTS.md` and the `/guide` doc — that's the PiForge code.
-- **Never overwritten:** `~/.pi/piforge.json` (your toggles and limits). New extensions that ship disabled by default are not added to your `disabled` list — compare with `config/piforge.json` after an update, or check `/piforge`.
+- **Never overwritten:** `~/.pi/piforge.json` (your toggles and limits). The one exception: `/piforge update` adds NEW extensions that ship disabled by default to your `disabled` list. The manual way does not — compare with `config/piforge.json` after an update, or check `/piforge`.
 - **Asked first:** `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` (Pi's own model/host/compaction config).
 - **Moved, not lost:** if you tuned limits the old way — by editing the constants in the *installed* `~/.pi/agent/extensions/incremental-guard.ts` — the update would replace that file. Both `install.sh` and `dev-link.sh` first run `migrate-config.mjs`, which copies any non-default value into `~/.pi/piforge.json` (a value already set there wins) and prints what it moved. Check the result with `/piforge limits`.
 
@@ -705,7 +710,8 @@ See [PI-SETUP.md](./PI-SETUP.md) for the complete reference — every config opt
 ```
 piforge/
 ├── README.md
-├── install.sh                          ← run this first (and after every update)
+├── install.sh                          ← run this first (later: /piforge update inside pi); --update asks nothing
+├── dev-link.sh                         ← same, but symlinks to the repo (for working on PiForge itself)
 ├── migrate-config.mjs                  ← run by install.sh/dev-link.sh: moves hand-edited limits into ~/.pi/piforge.json
 ├── PI-SETUP.md                         ← full reference guide
 ├── bench/                              ← dev-side test harness (never installed)
@@ -726,7 +732,7 @@ piforge/
 │   ├── acceptance-guard.ts             ← runs .think/_acceptance.sh; blocks "Status: complete" unless it exits 0
 │   ├── progress-checkpoint.ts          ← stalled session (no file changes) → forced "done or next action" checkpoint
 │   ├── loop-guard.ts                   ← detects repetition loops + malformed tool calls
-│   ├── piforge-manager.ts              ← /piforge: toggles + limits (limits|set|reset) → ~/.pi/piforge.json
+│   ├── piforge-manager.ts              ← /piforge: toggles + limits (limits|set|reset) → ~/.pi/piforge.json; update
 │   ├── distill.ts                      ← /distill + distill_codebase tool
 │   ├── distill-query.ts                ← /l1 /l2 /l3 direct level queries + /distill-status
 │   ├── deep-research.ts                ← /research — multi-round research pipeline (coded, not prompted)

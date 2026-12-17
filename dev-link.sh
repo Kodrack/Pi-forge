@@ -12,6 +12,9 @@ PI_DIR="$HOME/.pi/agent"
 
 mkdir -p "$PI_DIR/extensions" "$PI_DIR/skills/incremental-codegen" "$PI_DIR/prompts"
 
+# Where this repo is, so /piforge update can find it (pwd -W = Windows path in Git Bash)
+(cd "$PIFORGE_DIR" && { pwd -W 2>/dev/null || pwd; }) > "$HOME/.pi/piforge-repo"
+
 # Limits used to be tuned by editing the installed incremental-guard.ts; linking
 # replaces it. Move any such edits into ~/.pi/piforge.json first.
 node "$PIFORGE_DIR/migrate-config.mjs" "$PI_DIR/extensions/incremental-guard.ts" \
