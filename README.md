@@ -230,7 +230,8 @@ The trigger is the bare `è` key (intercepted via a custom editor component — 
 
 | Extension | What it does | Default |
 |---|---|---|
-| `lmstudio-console.ts` | `/lmstudio` — interactive console over LM Studio's management REST API: pick a model from the server's list (load state, quant, context shown), then load / unload / swap / reload at a different context length. Works against remote instances — the base URL comes from the `lmstudio` provider in `~/.pi/agent/models.json` (override with `LMSTUDIO_URL`) | on |
+| `lmstudio-console.ts` | `/lmstudio` — interactive console over LM Studio's management REST API: pick a model from the server's list (load state, quant, context shown), then load / unload / swap / reload at a different context length. Works against remote instances — the base URL comes from the `lmstudio` provider in `~/.pi/agent/models.json` (override with `LMSTUDIO_URL`). Selecting an lmstudio model in `/model` unloads the others first, **including Unsloth Studio's on the same machine**: one model in VRAM at a time. If the old model cannot be unloaded, the new one is not loaded and pi says so | on |
+| `unsloth-console.ts` | `/unsloth` — Unsloth Studio console: finds Studio on this PC (port from its pid file, else 8888+), adds it as provider `unsloth` via llm-setup, then pick a model to use in pi / load / unload. Studio picks the context from its own launch settings. Selecting an unsloth model in `/model` loads it, after unloading whatever else is loaded in Studio **or in LM Studio on the same machine** (see below). A remote Studio needs LAN access on and `llm.unslothApiKey` | on |
 
 ```
 /lmstudio                     # interactive: select model → load / unload / swap
@@ -245,7 +246,7 @@ Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for ac
 
 | Extension | What it does | Default |
 |---|---|---|
-| `llm-setup.ts` | `/llm` — one place for WHERE Pi's local models live: the `llm` section of `~/.pi/piforge.json` holds the LM Studio and (optional) generic OpenAI-compatible server addresses, set by the `/llm setup` wizard (this PC / LAN scan / typed address) and rerun with `/llm reset`. At session start the LM Studio models are discovered (`/api/v1/models`: vision and reasoning from the server, embeddings skipped) and written into the `lmstudio` provider of `~/.pi/agent/models.json` (backup in `models.json.bak-llm-setup`), so `/model` and `/lmstudio` work as before. The first time a model is used on a machine Pi asks its context length once and saves it per machine | on |
+| `llm-setup.ts` | `/llm` — one place for WHERE Pi's local models live: the `llm` section of `~/.pi/piforge.json` holds the LM Studio and (optional) generic OpenAI-compatible server addresses, set by the `/llm setup` wizard (this PC / LAN scan / typed address) and rerun with `/llm reset`. At session start the LM Studio models are discovered (`/api/v1/models`: vision and reasoning from the server, embeddings skipped) and written into the `lmstudio` provider of `~/.pi/agent/models.json` (backup in `models.json.bak-llm-setup`), so `/model` and `/lmstudio` work as before. The first time a model is used on a machine Pi asks its context length once and saves it per machine. Pi's own `/model` picker (patched, see below) shows next to each model the server it comes from, its context and when it was last seen/used (`was on …` if it moved), and gets a last row **⟳ Scan models on the configured LLM endpoint** that adds the server's new models with the saved contexts — no restart, no `/llm refresh` | on |
 
 ```
 /llm                          # menu: setup, reset, change a model's context
@@ -257,6 +258,7 @@ Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for ac
 /llm openai 192.168.1.60:8000 # any other OpenAI-compatible server → provider "lan-openai"
 /llm refresh                  # rediscover the models now
 /llm ctx <model> <tokens>     # change a saved context (applies on the next load)
+/model                        # pi's picker (patched): server, context, last seen/used per model + "⟳ Scan models on the configured LLM endpoint" row
 ```
 
 ```json
@@ -561,6 +563,8 @@ Then:
 
 `install.sh` also runs `patch-pi-loader.sh`, which removes `CLAUDE.md`/`CLAUDE.MD` from Pi's context-file candidates (`dist/core/resource-loader.js`). Pi loads one context file per directory from `["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]` for the cwd **and every ancestor directory**, so without the patch any repo with a `CLAUDE.md` and no `AGENTS.md` silently feeds Claude-Code instructions to the local model — often 10KB+ that does not apply to it. Pi offers no setting for this: `--no-context-files` is CLI-only and all-or-nothing, and `ExtensionAPI` has `getSystemPrompt()` with no setter. **Upgrading pi reverts the patch** — re-run `bash install.sh` (or `bash patch-pi-loader.sh`) afterwards. Revert with the `.piforge-bak` file it leaves beside the loader.
 
+`install.sh` also runs `patch-pi-model-selector.mjs`, which patches Pi's `/model` picker (`dist/modes/interactive/components/model-selector.js`, also opened by Ctrl+L). Upstream it shows only `id [provider]`, so with several servers you cannot tell where a model lives, and Pi handles `/model` before any extension command, so an extension cannot replace it. The patch adds, after each model, `host · context · used/seen date` and a last row **⟳ Scan models on the configured LLM endpoint**; both are filled by `llm-setup.ts` through two globals (`__piforgeModelSource`, `__piforgeScanModels`), so without that extension the picker behaves as upstream. Where each model was last seen/used is kept in `llm.sources` of `~/.pi/piforge.json`. The patch is idempotent and anchored on exact upstream lines: if Pi's picker changes it is skipped with a warning instead of half-applied. **Upgrading pi reverts it** — re-run `bash install.sh` (or `node patch-pi-model-selector.mjs`); revert with the `.piforge-bak` beside the file.
+
 On startup you should see:
 ```
 incremental-guard active (write: 100 lines/6000 chars, edit: 60 lines/3000 chars, bash: 100 lines/6000 chars)
@@ -746,6 +750,7 @@ piforge/
 │   ├── hints.ts                       ← fixed command-hint line under the prompt box
 │   ├── pipeline.ts                    ← /pipeline: run step-by-step pipelines in the background + live board
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
+│   ├── unsloth-console.ts             ← /unsloth: pick/load/unload models on Unsloth Studio
 │   ├── llm-setup.ts                   ← /llm: LM Studio / OpenAI server address, model discovery, context per model
 │   ├── web-look.ts                    ← look_at_page tool + /look: headless screenshot, console errors, failed requests
 │   └── queue.ts                       ← /q "message" — post-completion task queue

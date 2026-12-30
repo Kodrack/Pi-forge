@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # searxng-up.sh — start a local, keyless SearXNG for PiForge web_search.
 # Self-hosted search backend: no API key, no browser, fully private.
-# web-search.ts queries http://localhost:8888/search?format=json
+# web-search.ts queries http://localhost:8889/search?format=json
 #
 # Usage:
 #   bash searxng-up.sh          # create config (first run) + start/restart container
@@ -9,7 +9,7 @@
 #   docker start searxng        # start it again later
 set -e
 
-PORT="${SEARXNG_PORT:-8888}"
+PORT="${SEARXNG_PORT:-8889}"
 CONF_DIR="${SEARXNG_CONF:-$HOME/searxng}"
 SETTINGS="$CONF_DIR/settings.yml"
 

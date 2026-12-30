@@ -14,7 +14,8 @@
 //
 // Auto-swap: selecting an lmstudio model via /model (or Ctrl+P) unloads every
 // other loaded model and loads the selected one at its models.json
-// contextWindow, so exactly one model is loaded at a time.
+// contextWindow, so exactly one model is loaded at a time. Unsloth Studio on the same
+// machine (unsloth-console.ts) is emptied first too, and the other way round.
 //
 // Install: copy to ~/.pi/agent/extensions/lmstudio-console.ts
 
@@ -112,6 +113,24 @@ async function unloadModel(id: string): Promise<void> {
   for (const inst of instances) await api("POST", "/api/v1/models/unload", { instance_id: inst });
 }
 
+// Empties the server before another one loads a model (called by unsloth-console).
+async function unloadAll(ctx: any): Promise<void> {
+  const loadedNow = async () => (await fetchModels()).filter((m) => m.state === "loaded" && !m.type.startsWith("embed"));
+  const loaded = await loadedNow();
+  if (loaded.length === 0) return;
+  try {
+    for (const m of loaded) {
+      ctx.ui.setStatus("lmstudio", `unloading ${m.id}…`);
+      await unloadModel(m.id);
+    }
+  } finally {
+    ctx.ui.setStatus("lmstudio", undefined);
+  }
+  const left = await loadedNow();
+  if (left.length) throw new Error(`${left.map((m) => m.id).join(", ")} still loaded in LM Studio`);
+  ctx.ui.notify(`lmstudio: unloaded ${loaded.map((m) => m.id).join(", ")}`, "info");
+}
+
 function fmtRow(m: LmModel): string {
   const dot = m.state === "loaded" ? "●" : "○";
   const quant = m.quantization ? ` ${m.quantization}` : "";
@@ -122,6 +141,52 @@ function fmtRow(m: LmModel): string {
   return `${dot} ${m.id}${quant}${ctx}`;
 }
 
+// ── one model in VRAM, across servers ──────────────────────────────────────
+// Shared with unsloth-console.ts through a global, because extensions are standalone
+// files (keep the two copies of this block identical). Every swap, on any server, takes
+// a number from the same counter (a newer pick cancels an older one) and runs in the
+// same queue: a load already in progress finishes first, then the next swap unloads it.
+interface SwapServer {
+  base: () => string | undefined; // undefined = not configured / disabled
+  unloadAll: (ctx: any) => Promise<void>; // throws if something is still loaded after it
+}
+const swapState: { seq: number; queue: Promise<unknown>; servers: Record<string, SwapServer> } =
+  ((globalThis as any).__piforgeSwap ??= { seq: 0, queue: Promise.resolve(), servers: {} });
+
+function queueSwap<T>(run: () => Promise<T>): Promise<T> {
+  const p = swapState.queue.then(run);
+  swapState.queue = p.catch(() => {});
+  return p;
+}
+
+// Servers on different machines do not share VRAM: leave those alone.
+function sameMachine(a: string, b: string): boolean {
+  const local = new Set(["127.0.0.1", "localhost", "[::1]"]);
+  for (const list of Object.values(os.networkInterfaces())) for (const i of list ?? []) local.add(i.address);
+  const name = (u: string) => {
+    const h = new URL(u).hostname;
+    return local.has(h) ? "local" : h;
+  };
+  return name(a) === name(b);
+}
+
+// Nothing listens there: the server is not running, so it holds no model.
+const isDown = (e: any) => e?.cause?.code === "ECONNREFUSED";
+
+async function freeOtherServers(ctx: any, self: string, selfBase: string) {
+  for (const [provider, server] of Object.entries(swapState.servers)) {
+    if (provider === self) continue;
+    const base = server.base();
+    if (!base || !sameMachine(base, selfBase)) continue;
+    try {
+      await server.unloadAll(ctx);
+    } catch (e: any) {
+      if (isDown(e)) continue;
+      throw new Error(`could not free ${provider} first, nothing loaded: ${e?.message ?? e}`);
+    }
+  }
+}
+
 // ── auto-swap on /model ────────────────────────────────────────────────────
 // When the user picks an lmstudio model via /model (or Ctrl+P cycling), make it
 // the ONLY loaded model on the server: unload everything else, then load it at
@@ -130,7 +195,6 @@ function fmtRow(m: LmModel): string {
 // models only loads the one you stop on. Also runs at session start/restore so
 // the startup model is enforced too (otherwise LM Studio JIT-loads it alongside).
 const SWAP_DEBOUNCE_MS = 800;
-let swapSeq = 0;
 
 function resolveServerId(wanted: string, models: LmModel[]): LmModel | undefined {
   return (
@@ -141,16 +205,25 @@ function resolveServerId(wanted: string, models: LmModel[]): LmModel | undefined
 }
 
 async function autoSwap(ctx: any, wantedId: string, contextWindow: number | undefined, seq: number) {
-  const stale = () => seq !== swapSeq;
+  const stale = () => seq !== swapState.seq;
   await new Promise((r) => setTimeout(r, SWAP_DEBOUNCE_MS));
   if (stale()) return;
+  await queueSwap(async () => {
+    if (!stale()) await swapNow(ctx, wantedId, contextWindow, stale);
+  });
+}
 
+async function swapNow(ctx: any, wantedId: string, contextWindow: number | undefined, stale: () => boolean) {
   const models = await fetchModels();
   const target = resolveServerId(wantedId, models);
   if (!target) {
     ctx.ui.notify(`lmstudio: "${wantedId}" isn't downloaded on ${baseUrl()} — nothing swapped`, "warning");
     return;
   }
+  // Background runs (no UI) never empty the server the user's own session is on.
+  if (ctx.hasUI) await freeOtherServers(ctx, "lmstudio", baseUrl());
+  if (stale()) return;
+
   const loaded = models.filter((m) => m.state === "loaded" && !m.type.startsWith("embed"));
   if (loaded.length === 1 && loaded[0].id === target.id) return; // already the only one
 
@@ -174,10 +247,12 @@ async function autoSwap(ctx: any, wantedId: string, contextWindow: number | unde
 }
 
 export default function (pi: ExtensionAPI) {
+  swapState.servers.lmstudio = { base: () => (isDisabled() ? undefined : baseUrl()), unloadAll };
+
   pi.on("model_select", async (event: any, ctx) => {
     if (isDisabled()) return;
     if (event.model?.provider !== "lmstudio") return;
-    const seq = ++swapSeq;
+    const seq = ++swapState.seq;
     // fire-and-forget: don't block the /model UI while a big model loads
     autoSwap(ctx, event.model.id, event.model.contextWindow, seq)
       .catch((e: any) => {
@@ -185,18 +260,20 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`lmstudio: auto-swap failed — ${msg} (server: ${baseUrl()})`, "error");
       })
       .finally(() => {
-        if (seq === swapSeq) ctx.ui.setStatus("lmstudio", undefined);
-      });
+        if (seq === swapState.seq) ctx.ui.setStatus("lmstudio", undefined);
+      })
+      .catch(() => {}); // the session (and its ctx) can be gone by the time a load ends
   });
 
   pi.on("session_start", async (_event, ctx: any) => {
     if (isDisabled()) return;
     const m = ctx.model;
     if (m?.provider === "lmstudio") {
-      const seq = ++swapSeq;
+      const seq = ++swapState.seq;
       autoSwap(ctx, m.id, m.contextWindow, seq)
         .catch((e: any) => ctx.ui.notify(`lmstudio: auto-swap failed — ${e?.message ?? e}`, "error"))
-        .finally(() => { if (seq === swapSeq) ctx.ui.setStatus("lmstudio", undefined); });
+        .finally(() => { if (seq === swapState.seq) ctx.ui.setStatus("lmstudio", undefined); })
+        .catch(() => {});
     }
     ctx.ui.notify(`lmstudio-console: active — /lmstudio → ${baseUrl()}`, "info");
   });

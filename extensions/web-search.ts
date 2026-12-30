@@ -6,7 +6,7 @@
 // The main pi context only sees the final summary, not raw web content.
 //
 // BACKEND: self-hosted SearXNG (keyless, no browser). Start it with
-//   bash searxng-up.sh        (runs SearXNG in Docker on :8888)
+//   bash searxng-up.sh        (runs SearXNG in Docker on :8889)
 // Override the URL with the SEARXNG_URL env var if you run it elsewhere.
 //
 // (Previously scraped DuckDuckGo's HTML endpoint, which now returns HTTP 202
@@ -56,7 +56,7 @@ const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
-const SEARXNG_URL = (process.env.SEARXNG_URL || "http://localhost:8888").replace(/\/$/, "");
+const SEARXNG_URL = (process.env.SEARXNG_URL || "http://localhost:8889").replace(/\/$/, "");
 const SEARXNG_CONF = process.env.SEARXNG_CONF || path.join(os.homedir(), "searxng");
 const SEARXNG_CONTAINER = "searxng";
 const MAX_PAGES = 3;              // fewer pages → smaller synthesis prompt → fits the timeout on slow local models
@@ -140,7 +140,7 @@ async function searxngSearch(query: string): Promise<Array<{ title: string; url:
 // ---------- SearXNG lifecycle (embedded so it works from any project dir) ----------
 
 function searxngPort(): string {
-  try { return new URL(SEARXNG_URL).port || "8888"; } catch { return "8888"; }
+  try { return new URL(SEARXNG_URL).port || "8889"; } catch { return "8889"; }
 }
 
 // Only auto-manage a container when pointing at localhost — a remote

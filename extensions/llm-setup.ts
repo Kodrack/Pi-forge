@@ -8,6 +8,8 @@
 //     "lmstudio": "http://127.0.0.1:1234",        LM Studio server (this PC or another machine)
 //     "openai":   "http://192.168.1.60:8000",     any other OpenAI-compatible server (optional:
 //                                                 llama-server, vLLM, Ollama…) → provider "lan-openai"
+//     "unsloth":  "http://127.0.0.1:8888",        Unsloth Studio (desktop or `unsloth studio`) → provider "unsloth"
+//     "unslothApiKey": "sk-…",                    only for a Studio on ANOTHER machine (localhost needs no key)
 //     "contexts": {                               filled by the first-use question, per machine
 //       "127.0.0.1:1234": { "qwen/qwen4-35b-a3b": 131072 }
 //     }
@@ -32,8 +34,15 @@
 //   /llm status                — addresses, reachability, models and their contexts
 //   /llm lmstudio <address>    — point at another LM Studio (e.g. 192.168.1.50 -> :1234)
 //   /llm openai <address>      — point at an OpenAI-compatible server (default port 8080)
+//   /llm unsloth <address>     — point at an Unsloth Studio (default port 8888)
 //   /llm refresh               — rediscover the models now
 //   /llm ctx <model> <tokens>  — change the saved context of a model on the current machine
+//
+// pi's own /model picker (once patch-pi-model-selector.sh has run) shows next to every
+// model the server it comes from, its context and when it was last seen/used ("was on X"
+// if it moved), and gets a last row "⟳ Scan models on the configured LLM endpoint" that
+// adds the server's new models with the contexts saved here. Where each model was last
+// seen/used is kept in llm.sources of piforge.json.
 //
 // Install: copy to ~/.pi/agent/extensions/llm-setup.ts
 
@@ -57,22 +66,32 @@ const DEFAULT_MAX_TOKENS = 16_384;
 const CTX_CHOICES = [32_768, 65_536, 131_072, 262_144];
 
 // Scan: TCP connect first (cheap), HTTP identify only the open ports.
-const SCAN_PORTS = [1234, 8080, 8000, 11434]; // LM Studio, llama-server, vLLM, Ollama
+const SCAN_PORTS = [1234, 8080, 8000, 11434, 8888, 8889]; // LM Studio, llama-server, vLLM, Ollama, Unsloth Studio
 const SCAN_CONNECT_MS = 400;
 const SCAN_PARALLEL = 200;
 const SCAN_MAX_SUBNETS = 4;
 const SKIP_INTERFACES = /mullvad|wireguard|tailscale|zerotier|vethernet|virtualbox|vmware|hyper-v|wsl|loopback|bluetooth|docker/i;
 
-type Kind = "lmstudio" | "openai";
-const KINDS: Kind[] = ["lmstudio", "openai"];
-const PROVIDER: Record<Kind, string> = { lmstudio: "lmstudio", openai: "lan-openai" };
-const DEFAULT_PORT: Record<Kind, string> = { lmstudio: "1234", openai: "8080" };
-const KIND_LABEL: Record<Kind, string> = { lmstudio: "LM Studio", openai: "OpenAI API" };
+type Kind = "lmstudio" | "openai" | "unsloth";
+const KINDS: Kind[] = ["lmstudio", "openai", "unsloth"];
+const PROVIDER: Record<Kind, string> = { lmstudio: "lmstudio", openai: "lan-openai", unsloth: "unsloth" };
+const DEFAULT_PORT: Record<Kind, string> = { lmstudio: "1234", openai: "8080", unsloth: "8888" };
+const KIND_LABEL: Record<Kind, string> = { lmstudio: "LM Studio", openai: "OpenAI API", unsloth: "Unsloth" };
 
 interface LlmConfig {
   lmstudio?: string;
   openai?: string;
+  unsloth?: string;
+  unslothApiKey?: string;
   contexts?: Record<string, Record<string, number>>;
+  // "provider/model" → the server it was last found on or used from (for /models)
+  sources?: Record<string, ModelSource>;
+}
+
+interface ModelSource {
+  url: string;
+  seen?: string; // YYYY-MM-DD the server last listed it
+  used?: string; // YYYY-MM-DD it was last selected
 }
 
 interface ServerModel {
@@ -82,6 +101,8 @@ interface ServerModel {
   reasoning: boolean;
   maxCtx?: number; // LM Studio: the most it can load
   servedCtx?: number; // generic server: the context it is actually running with
+  loaded?: boolean; // LM Studio / Unsloth: in memory right now (generic servers: unknown)
+  loadedCtx?: number; // the context it is loaded at
 }
 
 interface FoundServer {
@@ -186,6 +207,41 @@ function saveContext(kind: Kind, modelId: string, ctxLen: number): LlmConfig {
   });
 }
 
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+// "http://127.0.0.1:1234/v1" -> "http://127.0.0.1:1234"
+const serverOf = (baseUrl: string | undefined) => (baseUrl ?? "").replace(/\/+$/, "").replace(/\/v1$/, "");
+
+// Remembers where models live: "seen" when a server lists them, "used" when picked.
+// Only writes piforge.json when something actually changed (at most once a day per model).
+function recordSources(entries: { key: string; url: string; seen?: boolean; used?: boolean }[]) {
+  if (entries.length === 0) return;
+  const day = today();
+  const cfg = readJson(PIFORGE_CONFIG) ?? {};
+  const sources: Record<string, ModelSource> = cfg.llm?.sources ?? {};
+  const dirty = entries.some((e) => {
+    const s = sources[e.key];
+    return !s || s.url !== e.url || (e.seen && s.seen !== day) || (e.used && s.used !== day);
+  });
+  if (!dirty) return;
+  const llm = updateLlmConfig((llm) => {
+    llm.sources = llm.sources ?? {};
+    for (const e of entries) {
+      const s = { ...(llm.sources[e.key] ?? {}), url: e.url };
+      if (e.seen) s.seen = day;
+      if (e.used) s.used = day;
+      llm.sources[e.key] = s;
+    }
+  });
+  sourcesCache = llm.sources;
+}
+
+// What the /model picker reads on every redraw: kept in memory, not re-read from disk.
+let sourcesCache: Record<string, ModelSource> | undefined;
+
 // ── servers ────────────────────────────────────────────────────────────────
 
 async function getJson(url: string, timeoutMs: number, init?: RequestInit): Promise<any> {
@@ -208,13 +264,18 @@ async function discoverLmStudio(base: string): Promise<ServerModel[]> {
   const res = await lmApi(base, "GET", "/api/v1/models", undefined, DISCOVERY_TIMEOUT_MS);
   return (res.models ?? [])
     .filter((m: any) => m?.key && !String(m.type ?? "").startsWith("embed"))
-    .map((m: any) => ({
-      id: m.key,
-      name: `${m.display_name ?? m.key}${m.quantization?.name ? ` ${m.quantization.name}` : ""} (LM Studio)`,
-      vision: !!m.capabilities?.vision,
-      reasoning: !!m.capabilities?.reasoning,
-      maxCtx: typeof m.max_context_length === "number" ? m.max_context_length : undefined,
-    }));
+    .map((m: any) => {
+      const inst: any[] = m.loaded_instances ?? [];
+      return {
+        id: m.key,
+        name: `${m.display_name ?? m.key}${m.quantization?.name ? ` ${m.quantization.name}` : ""} (LM Studio)`,
+        vision: !!m.capabilities?.vision,
+        reasoning: !!m.capabilities?.reasoning,
+        maxCtx: typeof m.max_context_length === "number" ? m.max_context_length : undefined,
+        loaded: inst.length > 0,
+        loadedCtx: inst[0]?.config?.context_length,
+      };
+    });
 }
 
 // Plain /v1/models: ids only, plus the running context when the server says it
@@ -235,8 +296,67 @@ async function discoverOpenAI(base: string): Promise<ServerModel[]> {
     });
 }
 
-// What answers on host:port? LM Studio first: it also answers /v1/models.
+// Unsloth Studio's /v1/models lists EVERY downloaded model ("loaded" marks the running
+// one, with its context). A model Studio loaded from another app's folder (LM Studio's)
+// is listed twice: once by its local path, once by its repo id. The path row is folded
+// into the repo row; a path with no repo twin stays, named after its last two folders.
+const isLocalPath = (id: string) => /^[a-z]:[\\/]/i.test(id) || id.startsWith("/");
+const pathTail = (id: string) => id.split(/[\\/]+/).filter(Boolean).slice(-2).join("/");
+
+async function discoverUnsloth(base: string): Promise<ServerModel[]> {
+  const res = await getJson(`${base}/v1/models`, DISCOVERY_TIMEOUT_MS, { headers: unslothHeaders() });
+  const rows: any[] = (res.data ?? []).filter((m: any) => m?.id && !/embed/i.test(m.id));
+  const byId = new Map(rows.filter((m) => !isLocalPath(m.id)).map((m) => [m.id.toLowerCase(), m]));
+  const out: ServerModel[] = [];
+  for (const m of rows) {
+    const twin = isLocalPath(m.id) ? byId.get(pathTail(m.id).toLowerCase()) : undefined;
+    if (!twin) continue;
+    twin.context_length ??= m.context_length;
+    twin.max_context_length ??= m.max_context_length;
+    twin.loaded = twin.loaded || m.loaded;
+  }
+  for (const m of rows) {
+    if (isLocalPath(m.id) && byId.has(pathTail(m.id).toLowerCase())) continue;
+    const label = isLocalPath(m.id) ? pathTail(m.id) : m.id;
+    const loadedCtx = m.loaded && typeof m.context_length === "number" && m.context_length > 0 ? m.context_length : undefined;
+    out.push({
+      loaded: !!m.loaded,
+      loadedCtx,
+      id: m.id,
+      name: `${label}${m.quant ? ` ${m.quant}` : ""} (Unsloth)`,
+      vision: false,
+      reasoning: REASONING_HINT.test(m.id),
+      maxCtx: typeof m.max_context_length === "number" ? m.max_context_length : undefined,
+      // only a loaded model has a real context: Studio picks it from its own launch settings
+      servedCtx: m.loaded && typeof m.context_length === "number" && m.context_length > 0 ? m.context_length : undefined,
+    });
+  }
+  return out;
+}
+
+// Localhost needs no key; a Studio on another machine wants its API key.
+function unslothHeaders(): Record<string, string> {
+  const key = process.env.UNSLOTH_API_KEY ?? readJson(PIFORGE_CONFIG)?.llm?.unslothApiKey;
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+// What answers on host:port? Unsloth Studio says so on /api/liveness; then LM Studio
+// (it also answers /v1/models), then any OpenAI server.
 async function identify(address: string): Promise<FoundServer | undefined> {
+  try {
+    const live = await getJson(`${address}/api/liveness`, 1500);
+    if (/unsloth/i.test(String(live?.service ?? ""))) {
+      let detail = "Unsloth Studio";
+      try {
+        const r = await getJson(`${address}/v1/models`, 1500, { headers: unslothHeaders() });
+        const loaded = (r.data ?? []).filter((m: any) => m.loaded).map((m: any) => (isLocalPath(m.id) ? pathTail(m.id) : m.id));
+        detail = loaded.length ? `loaded: ${[...new Set(loaded)].join(", ")}` : `${(r.data ?? []).length} models, none loaded`;
+      } catch (e: any) {
+        detail = `needs an API key (${e?.message ?? e})`;
+      }
+      return { kind: "unsloth", address, detail };
+    }
+  } catch {}
   try {
     const r = await getJson(`${address}/api/v1/models`, 1500);
     if (Array.isArray(r?.models)) {
@@ -317,6 +437,71 @@ function lanHosts(): string[] {
 const lastMaxCtx = new Map<string, number>();
 const lastServedCtx = new Map<string, number>();
 
+// What each configured server has in memory right now, per "provider/model" → loaded context
+// (0 = loaded, context unknown). Only providers that can say (LM Studio, Unsloth) are in
+// loadedKnown; the /model picker marks their loaded models and lists them on top.
+let loadedNow = new Map<string, number>();
+let loadedKnown = new Set<string>();
+const LOADED_KINDS: Kind[] = ["lmstudio", "unsloth"];
+
+function recordLoaded(found: Found, llm: LlmConfig) {
+  const next = new Map(loadedNow);
+  const known = new Set(loadedKnown);
+  for (const kind of LOADED_KINDS) {
+    const provider = PROVIDER[kind];
+    if (!llm[kind]) {
+      known.delete(provider);
+      continue;
+    }
+    if (!found[kind]) continue; // not reached this time: keep what we knew
+    for (const key of [...next.keys()]) if (key.startsWith(provider + "/")) next.delete(key);
+    for (const m of found[kind]!) if (m.loaded) next.set(`${provider}/${m.id}`, m.loadedCtx ?? 0);
+    known.add(provider);
+  }
+  loadedNow = next;
+  loadedKnown = known;
+}
+
+// Asks only the servers that can say what is loaded; never touches models.json.
+let loadedInFlight: Promise<void> | undefined;
+function refreshLoaded(): Promise<void> {
+  loadedInFlight ??= (async () => {
+    const llm = loadLlmConfig();
+    const found: Found = {};
+    await Promise.all(
+      LOADED_KINDS.filter((k) => llm[k]).map(async (k) => {
+        try {
+          found[k] = await (k === "lmstudio" ? discoverLmStudio : discoverUnsloth)(llm[k]!);
+        } catch {}
+      }),
+    );
+    recordLoaded(found, llm);
+  })().finally(() => (loadedInFlight = undefined));
+  return loadedInFlight;
+}
+
+// "● loaded @ 133k" after a picker row (empty when not loaded or not knowable).
+function loadedBadge(m: any): string {
+  if (!m?.provider || !m?.id || !loadedKnown.has(m.provider)) return "";
+  const ctx = loadedNow.get(`${m.provider}/${m.id}`);
+  if (ctx === undefined) return "";
+  return ctx ? `  ● loaded @ ${fmtK(ctx)}` : "  ● loaded";
+}
+
+// Lines under the picker's search box: what every server has in memory right now.
+function loadedSummary(): string[] {
+  const llm = readJson(PIFORGE_CONFIG)?.llm ?? {};
+  const lines: string[] = [];
+  for (const kind of LOADED_KINDS) {
+    const provider = PROVIDER[kind];
+    if (!loadedKnown.has(provider) || !llm[kind]) continue;
+    const rows = [...loadedNow].filter(([k]) => k.startsWith(provider + "/"));
+    const what = rows.length ? rows.map(([k, c]) => `${k.slice(provider.length + 1)}${c ? ` (${fmtK(c)})` : ""}`).join(", ") : "nothing";
+    lines.push(`● ${KIND_LABEL[kind]} ${hostKey(llm[kind])} has loaded: ${what}`);
+  }
+  return lines;
+}
+
 function contextFor(llm: LlmConfig, kind: Kind, m: ServerModel): number {
   if (m.servedCtx) return m.servedCtx;
   const saved = savedContext(llm, kind, m.id);
@@ -344,6 +529,9 @@ function buildProvider(llm: LlmConfig, kind: Kind, found: ServerModel[] | undefi
     apiKey: kind === "lmstudio" ? "lm-studio" : "none",
     compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
     ...(current ?? {}),
+    // Studio treats a bearer as keyless only if it is empty or one of its approved
+    // placeholders ("not-needed", "lm-studio"…); any other made-up key is a 401.
+    ...(kind === "unsloth" ? { apiKey: process.env.UNSLOTH_API_KEY ?? llm.unslothApiKey ?? "not-needed" } : {}),
     baseUrl: `${llm[kind]}/v1`,
     models,
   };
@@ -397,8 +585,25 @@ async function refresh(pi: ExtensionAPI, writeFile: boolean): Promise<RefreshRes
       errors[kind] = e?.name === "TimeoutError" ? "not reachable" : (e?.message ?? String(e));
     }
   };
-  await Promise.all([run("lmstudio", discoverLmStudio), run("openai", discoverOpenAI)]);
+  await Promise.all([run("lmstudio", discoverLmStudio), run("openai", discoverOpenAI), run("unsloth", discoverUnsloth)]);
+  recordLoaded(found, llm);
+  // Studio reports a context only for the loaded model: remember it, so the model keeps
+  // that context in pi after Studio unloads it (instead of falling back to 32k).
+  if (writeFile && llm.unsloth) {
+    const served = (found.unsloth ?? []).filter((m) => m.servedCtx && savedContext(llm, "unsloth", m.id) !== m.servedCtx);
+    if (served.length) {
+      const updated = updateLlmConfig((c) => {
+        const host = hostKey(c.unsloth!);
+        c.contexts = c.contexts ?? {};
+        c.contexts[host] = { ...(c.contexts[host] ?? {}), ...Object.fromEntries(served.map((m) => [m.id, m.servedCtx!])) };
+      });
+      llm.contexts = updated.contexts;
+    }
+  }
   const changed = applyProviders(pi, llm, found, writeFile);
+  if (writeFile) {
+    recordSources(KINDS.flatMap((k) => (found[k] ?? []).map((m) => ({ key: `${PROVIDER[k]}/${m.id}`, url: llm[k]!, seen: true }))));
+  }
   return { llm, found, errors, changed };
 }
 
@@ -453,9 +658,16 @@ function ensureLoadedAt(ctx: any, base: string, modelId: string, ctxLen: number,
 // model object in place: handlers after this one (lmstudio-console) and pi's own context
 // accounting see the chosen value.
 async function onModelUsed(pi: ExtensionAPI, ctx: any, model: any) {
+  if (ctx.hasUI && model?.provider && model?.id && model?.baseUrl) {
+    try {
+      recordSources([{ key: `${model.provider}/${model.id}`, url: serverOf(model.baseUrl), used: true }]);
+    } catch {}
+  }
   const kind = kindOfProvider(model?.provider);
-  if (!ctx.hasUI || (kind !== "lmstudio" && kind !== "openai")) return;
-  const seq = ++selectSeq;
+  // Unsloth Studio picks the context from its own launch settings: nothing to ask.
+  if (!ctx.hasUI) return;
+  const seq = ++selectSeq; // any new pick stops ensureLoadedAt from reloading the old model
+  if (kind !== "lmstudio" && kind !== "openai") return;
   const llm = loadLlmConfig();
   if (!llm[kind] || savedContext(llm, kind, model.id)) return;
   if (lastServedCtx.has(`${model.provider}/${model.id}`)) return; // the server decides it
@@ -519,7 +731,7 @@ async function findServers(ctx: any): Promise<FoundServer[] | undefined> {
 async function runSetup(pi: ExtensionAPI, ctx: any): Promise<boolean> {
   let found = await findServers(ctx);
   while (found && found.length === 0) {
-    ctx.ui.notify("llm-setup: no LM Studio / OpenAI server found there", "warning");
+    ctx.ui.notify("llm-setup: no LM Studio / Unsloth / OpenAI server found there", "warning");
     found = await findServers(ctx);
   }
   if (!found) return false;
@@ -591,7 +803,78 @@ function statusText(r: RefreshResult): string {
   return lines.join("\n");
 }
 
+// ── /model picker hooks ────────────────────────────────────────────────────
+// pi's built-in /model picker (patched by patch-pi-model-selector.sh) calls these two
+// globals: the server each model comes from, and the "Scan models on the configured
+// LLM endpoint" row. Without the patch they are simply never called.
+
+const localModelKeys = () => {
+  const providers = readJson(MODELS_JSON)?.providers ?? {};
+  return new Set(KINDS.flatMap((k) => (providers[PROVIDER[k]]?.models ?? []).map((m: any) => `${PROVIDER[k]}/${m.id}`)));
+};
+
+// Rediscovers the configured servers; returns what the list gained / lost.
+async function scanConfigured(pi: ExtensionAPI): Promise<string> {
+  const llm = loadLlmConfig();
+  if (!KINDS.some((k) => llm[k])) return "No LLM endpoint configured — run /llm setup first";
+  const before = localModelKeys();
+  const r = await refresh(pi, true);
+  const after = localModelKeys();
+  const added = [...after].filter((k) => !before.has(k));
+  const removed = [...before].filter((k) => !after.has(k));
+  const lines: string[] = [];
+  for (const k of KINDS) {
+    if (!r.llm[k]) continue;
+    lines.push(r.errors[k] ? `${r.llm[k]}: ✗ ${r.errors[k]} — list unchanged` : `${r.llm[k]}: ✓ ${r.found[k]!.length} models`);
+  }
+  for (const key of added) {
+    const [provider, ...rest] = key.split("/");
+    const id = rest.join("/");
+    const saved = savedContext(r.llm, kindOfProvider(provider)!, id);
+    lines.push(`+ ${key} — ${saved ? `${fmtK(saved)} ctx (from /llm)` : "context asked on first use"}`);
+  }
+  for (const key of removed) lines.push(`− ${key} (no longer on the server)`);
+  if (!added.length && !removed.length) lines.push("no new models");
+  return lines.join("\n");
+}
+
+// "  127.0.0.1:1234 · 131k · used 2026-12-14 (was on 192.168.1.57:1234)"
+function modelSource(m: any): string {
+  if (!m?.provider || !m?.id) return "";
+  const url = serverOf(m.baseUrl);
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch {}
+  const src = (sourcesCache ??= readJson(PIFORGE_CONFIG)?.llm?.sources ?? {})[`${m.provider}/${m.id}`];
+  const parts = [host];
+  if (m.contextWindow) parts.push(`${fmtK(m.contextWindow)} ctx`);
+  if (src?.used) parts.push(`used ${src.used}`);
+  else if (src?.seen) parts.push(`seen ${src.seen}`);
+  let out = "  " + parts.filter(Boolean).join(" · ");
+  if (src?.url && url && src.url !== url) out += ` (was on ${hostKey(src.url)})`;
+  return out;
+}
+
 export default function (pi: ExtensionAPI) {
+  // HOOKS FOR PI'S PATCHED /model PICKER (patch-pi-model-selector.mjs)
+  (globalThis as any).__piforgeScanModels = () => scanConfigured(pi);
+  (globalThis as any).__piforgeModelSource = modelSource;
+  (globalThis as any).__piforgeModelLoaded = loadedBadge;
+  (globalThis as any).__piforgeLoadedSummary = loadedSummary;
+  // THE PICKER CALLS THIS WHEN IT OPENS; onChange REDRAWS IT ONCE THE SERVERS ANSWERED
+  (globalThis as any).__piforgeLoadedRefresh = (onChange: () => void) =>
+    refreshLoaded().then(onChange, () => {});
+  // HOOKS FOR /unsloth (unsloth-console.ts): POINT AT A STUDIO AND REDISCOVER ITS MODELS
+  (globalThis as any).__piforgeLlmSetAddress = (kind: Kind, address: string) => {
+    loadLlmConfig();
+    updateLlmConfig((llm) => {
+      llm[kind] = normalizeAddress(address, DEFAULT_PORT[kind]);
+    });
+    return refresh(pi, true);
+  };
+  (globalThis as any).__piforgeLlmRefresh = () => refresh(pi, true);
+
   pi.on("session_start", async (_event, ctx: any) => {
     if (isDisabled()) return;
     // Nothing configured anywhere yet: run the wizard instead of guessing.
@@ -638,7 +921,7 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.notify(`llm-setup: ${modelId} → ${ctxLen} ctx on ${hostKey(llm[kind]!)} (next load; /lmstudio to reload now)`, "info");
   };
 
-  const usage = "usage: /llm [setup | reset | scan | status | refresh | lmstudio <address> | openai <address> | ctx <model> <tokens>]";
+  const usage = "usage: /llm [setup | reset | scan | status | refresh | lmstudio <address> | openai <address> | unsloth <address> | ctx <model> <tokens>]";
 
   pi.registerCommand("llm", {
     description: "Local LLM setup: find servers (this PC / LAN scan / address), model discovery, per-model context",
@@ -660,7 +943,7 @@ export default function (pi: ExtensionAPI) {
           const found = await scan(lanHosts()).finally(() => ctx.ui.setStatus("llm-setup", undefined));
           return ctx.ui.notify(found.length ? found.map(serverRow).join("\n") : "llm-setup: no model server found on this PC or the LAN", "info");
         }
-        if (sub === "lmstudio" || sub === "openai") {
+        if (sub === "lmstudio" || sub === "openai" || sub === "unsloth") {
           if (!parts[1]) return ctx.ui.notify(`usage: /llm ${sub} <address>  (e.g. 192.168.1.50)`, "info");
           return await setAddress(ctx, sub, parts[1]);
         }
@@ -694,6 +977,7 @@ export default function (pi: ExtensionAPI) {
         if (action.startsWith("Reset")) return await runReset(pi, ctx);
 
         const entries = (["lmstudio", "openai"] as Kind[]).flatMap((k) =>
+          // UNSLOTH IS LEFT OUT: STUDIO PICKS THE CONTEXT ITSELF
           (r.found[k] ?? []).filter((m) => !m.servedCtx).map((m) => ({ kind: k, id: m.id })),
         );
         if (entries.length === 0) return ctx.ui.notify("llm-setup: no models with a choosable context on the configured servers", "warning");

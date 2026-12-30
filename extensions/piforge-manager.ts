@@ -44,6 +44,7 @@ const TOGGLEABLE = [
   { name: "voice-input",        description: "Push-to-talk voice input (è key), local STT via parakeet or moonshine" },
   { name: "project-jail",       description: "Blocks file mutations outside the project root (cwd) — write/edit/bash confined to the project" },
   { name: "lmstudio-console",   description: "/lmstudio — list/load/unload models on the LM Studio server (interactive console)" },
+  { name: "unsloth-console",    description: "/unsloth — use Unsloth Studio as pi's model server: pick, load and unload its models" },
   { name: "llm-setup",          description: "/llm — where Pi points: LM Studio / OpenAI server address in piforge.json, models auto-discovered, context asked once per model per machine" },
   { name: "web-look",           description: "look_at_page tool + /look <url> — headless Chromium screenshot the model can see, plus console errors, failed requests and visible text" },
   { name: "branch",             description: "/branch — prints (and copies) a pi --fork command that opens this chat as an independent branch in another terminal" },

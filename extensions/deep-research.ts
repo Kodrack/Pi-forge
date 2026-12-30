@@ -40,7 +40,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // ── CONFIG ──────────────────────────────────────────────────────────────────
 
 const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
-const SEARXNG_URL = (process.env.SEARXNG_URL || "http://localhost:8888").replace(/\/$/, "");
+const SEARXNG_URL = (process.env.SEARXNG_URL || "http://localhost:8889").replace(/\/$/, "");
 
 const MAX_SUBQUESTIONS = 5;       // decompose cap — more drowns a local model
 const MAX_ROUNDS = 3;             // hard cap incl. round 1 (--rounds can lower it)

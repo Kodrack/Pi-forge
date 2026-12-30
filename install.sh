@@ -129,6 +129,12 @@ done
 # local model. Idempotent; must be re-run after upgrading pi.
 bash "$PIFORGE_DIR/patch-pi-loader.sh"
 
+# ---------- 6c. Patch Pi's /model picker ----------
+# Shows the server each model comes from (+ context, last seen/used) and adds a
+# "Scan models on the configured LLM endpoint" row, both fed by llm-setup.ts.
+# Idempotent; must be re-run after upgrading pi.
+node "$PIFORGE_DIR/patch-pi-model-selector.mjs" || true
+
 # ---------- 7. Done ----------
 echo ""
 echo "╔══════════════════════════════════════╗"
