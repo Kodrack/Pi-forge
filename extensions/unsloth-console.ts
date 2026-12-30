@@ -2,8 +2,8 @@
 // /unsloth — use Unsloth Studio (desktop app or `unsloth studio`) as Pi's model server.
 //
 // Studio speaks the OpenAI API on its own port (8888 by default, 8889… when that is
-// taken) and, from this PC, needs no API key. Its /v1/models lists every downloaded
-// model; "loaded" marks the one running, with the context Studio loaded it at.
+// taken). Its /v1/models lists every downloaded model; "loaded" marks the one running,
+// with the context Studio loaded it at.
 // Load / unload go through Studio's llama-server style routes (POST /models/load|unload),
 // which use the launch settings saved in Studio (context, MTP, GPU layers…).
 //
@@ -17,12 +17,17 @@
 //   /unsloth load <model>    — load a model in Studio (pi's model unchanged)
 //   /unsloth unload [model]  — unload a model (default: the loaded one)
 //   /unsloth connect [addr]  — point pi at a Studio (default: find it on this PC)
+//   /unsloth key             — replace the saved API key
 //
 // Picking an unsloth model in /model (or Ctrl+P) makes it the only loaded one: whatever
 // else is loaded in Studio, or in LM Studio on the same machine (lmstudio-console.ts), is
 // unloaded first, then the model is loaded. Same for the model a session starts with.
-// A Studio on another machine needs its LAN access on and an API key: put the key in
-// llm.unslothApiKey of ~/.pi/piforge.json (or UNSLOTH_API_KEY) and /unsloth connect <ip>.
+// Studio wants a "Full access" API key to load and unload models. llm-setup tests it when
+// connecting and before every load, and asks for it (with a short guide) when Studio refuses.
+// It is saved as llm.unslothApiKey in ~/.pi/piforge.json; UNSLOTH_API_KEY wins over it.
+// The user can also go without a key (Studio's "Keyless API access"): pi then only chats with
+// the model Studio has loaded, and never loads or unloads one.
+// A Studio on another machine also needs its LAN access on.
 //
 // Install: copy to ~/.pi/agent/extensions/unsloth-console.ts
 
@@ -95,7 +100,7 @@ async function call(base: string, method: "GET" | "POST", endpoint: string, body
   if (!res.ok || json?.error) {
     const e = json?.detail ?? json?.error;
     const msg = typeof e === "string" ? e : e?.message ?? `HTTP ${res.status}`;
-    throw new Error(res.status === 401 ? `${msg} — a Studio on another PC needs llm.unslothApiKey in ~/.pi/piforge.json` : msg);
+    throw new Error(res.status === 401 || res.status === 403 ? `${msg}: pi needs a "Full access" key for this — type /unsloth key, or do it in Unsloth` : msg);
   }
   return json;
 }
@@ -129,21 +134,30 @@ async function detectLocal(): Promise<string | undefined> {
 const isLocalPath = (id: string) => /^[a-z]:[\\/]/i.test(id) || id.startsWith("/");
 const pathTail = (id: string) => id.split(/[\\/]+/).filter(Boolean).slice(-2).join("/");
 
-// Same folding as llm-setup: a model loaded from another app's folder shows up twice
-// (local path + repo id); keep the repo id, with the path row's loaded state and context.
+// Studio lists the model it is running a second time: by its local path when it was loaded
+// from another app's folder, or by its bare name ("Qwen4-GGUF" next to "org/Qwen4-GGUF").
+// Returns the repo row that is the same model.
+function repoTwin(m: any, rows: any[]): any {
+  const isRepo = (r: any) => r !== m && r.id.includes("/") && !isLocalPath(r.id);
+  if (isLocalPath(m.id)) return rows.find((r) => isRepo(r) && r.id.toLowerCase() === pathTail(m.id).toLowerCase());
+  if (m.id.includes("/") || !m.loaded) return undefined;
+  return rows.find((r) => isRepo(r) && r.loaded && r.quant === m.quant && r.id.toLowerCase().endsWith(`/${m.id.toLowerCase()}`));
+}
+
+// Same folding as llm-setup: keep the repo row, with the second row's loaded state and context.
 async function fetchModels(base: string): Promise<StudioModel[]> {
   const rows: any[] = ((await call(base, "GET", "/v1/models")).data ?? []).filter((m: any) => m?.id && !/embed/i.test(m.id));
-  const byId = new Map(rows.filter((m) => !isLocalPath(m.id)).map((m) => [m.id.toLowerCase(), m]));
+  const twins = new Map(rows.map((m) => [m, repoTwin(m, rows)]));
   const out: StudioModel[] = [];
   for (const m of rows) {
-    const twin = isLocalPath(m.id) ? byId.get(pathTail(m.id).toLowerCase()) : undefined;
+    const twin = twins.get(m);
     if (!twin) continue;
     twin.context_length ??= m.context_length;
     twin.max_context_length ??= m.max_context_length;
     twin.loaded = twin.loaded || m.loaded;
   }
   for (const m of rows) {
-    if (isLocalPath(m.id) && byId.has(pathTail(m.id).toLowerCase())) continue;
+    if (twins.get(m)) continue;
     out.push({
       id: m.id,
       label: isLocalPath(m.id) ? pathTail(m.id) : m.id,
@@ -255,42 +269,61 @@ export default function (pi: ExtensionAPI) {
   // Rediscovers Studio's models into the "unsloth" provider (llm-setup owns models.json).
   const rediscover = async (): Promise<any> => (globalThis as any).__piforgeLlmRefresh?.();
 
-  // Configured and alive → that; else find Studio on this PC and point llm-setup at it.
-  async function ensureServer(ctx: any, explicit?: string): Promise<string | undefined> {
-    const setAddress = (globalThis as any).__piforgeLlmSetAddress;
-    if (explicit) {
-      const base = strip(/^https?:\/\//i.test(explicit) ? explicit : `http://${explicit}`);
-      const withPort = /:\d+$/.test(base) ? base : `${base}:8888`;
-      if (!(await isStudio(withPort))) {
-        ctx.ui.notify(`unsloth: no Unsloth Studio answers on ${withPort} (LAN access on in Studio's settings?)`, "error");
-        return undefined;
-      }
-      if (setAddress) await setAddress("unsloth", withPort);
-      return withPort;
-    }
+  // Points pi at a Studio and gets its key working (llm-setup owns both). It tells the user
+  // how it went; false = not connected.
+  async function connect(ctx: any, address: string, need: "connect" | "new-key" = "connect"): Promise<boolean> {
+    const connectUnsloth = (globalThis as any).__piforgeUnslothConnect;
+    if (connectUnsloth) return connectUnsloth(ctx, address, need);
+    ctx.ui.notify("unsloth: llm-setup is disabled, so pi cannot get an unsloth provider (/piforge enable llm-setup)", "error");
+    return false;
+  }
+
+  // What pi may do on this Studio; llm-setup asks the user when that is not enough.
+  // full = load and unload, chat-only = no key: use what is loaded, none = not set up.
+  type Access = "full" | "chat-only" | "none";
+  const getAccess = async (ctx: any, base: string, need: "connect" | "load"): Promise<Access> =>
+    (await (globalThis as any).__piforgeUnslothAccess?.(ctx, base, need)) ?? "full";
+
+  // To use one model: a key matters only when that model still has to be loaded.
+  async function accessFor(ctx: any, base: string, id: string): Promise<Access> {
+    const access = await getAccess(ctx, base, "connect");
+    if (access !== "chat-only") return access;
+    const models = await fetchModels(base);
+    const m = findModel(models, id);
+    const ready = !m || models.some((x) => x.loaded && sameBuild(x, m));
+    return ready ? access : getAccess(ctx, base, "load");
+  }
+
+  // For an explicit load / unload. Tells the user when there is no key for it.
+  async function mayLoad(ctx: any, base: string): Promise<boolean> {
+    const access = await getAccess(ctx, base, "load");
+    if (access === "chat-only") ctx.ui.notify("unsloth: without a key pi cannot load or unload models — do it in Unsloth, or type /unsloth key", "warning");
+    return access === "full";
+  }
+
+  // The configured Studio when it answers, else one running on this PC.
+  async function findServer(ctx: any): Promise<string | undefined> {
     const current = configuredUrl();
     if (current && (await isStudio(current))) return current;
-    const found = await detectLocal();
-    if (!found) {
+    const local = await detectLocal();
+    if (!local) {
       ctx.ui.notify(
         `unsloth: Unsloth Studio is not running on this PC${current ? ` (and ${current} does not answer)` : ""} — start the desktop app, or /unsloth connect <ip>`,
         "error",
       );
-      return undefined;
     }
-    if (found !== current) {
-      if (!setAddress) {
-        ctx.ui.notify("unsloth: llm-setup is disabled, so pi cannot get an unsloth provider (/piforge enable llm-setup)", "error");
-        return undefined;
-      }
-      await setAddress("unsloth", found);
-      ctx.ui.notify(`unsloth: found Unsloth Studio at ${found} — added as provider "unsloth"`, "info");
-    }
-    return found;
+    return local;
   }
 
-  // Makes a model the only loaded one. False = not done (superseded, or not on Studio).
-  const swapTo = (ctx: any, base: string, id: string, seq: number): Promise<boolean> =>
+  async function ensureServer(ctx: any): Promise<string | undefined> {
+    const base = await findServer(ctx);
+    if (!base || base === configuredUrl()) return base;
+    return (await connect(ctx, base)) ? base : undefined;
+  }
+
+  // Makes a model the only loaded one. False = not done (superseded, not on Studio, or not
+  // loaded there and pi has no key to load it).
+  const swapTo = (ctx: any, base: string, id: string, seq: number, access: Access): Promise<boolean> =>
     queueSwap(async () => {
       const stale = () => seq !== swapState.seq;
       if (stale()) return false;
@@ -300,10 +333,15 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`unsloth: "${id}" is not in Unsloth Studio — nothing swapped (/llm refresh updates the list)`, "warning");
         return false;
       }
+      const loaded = models.filter((x) => x.loaded && !x.task);
+      if (access !== "full" && !loaded.some((x) => sameBuild(x, m))) {
+        const instead = loaded.length ? `, or pick ${loaded[0].label} (loaded now)` : "";
+        ctx.ui.notify(`unsloth: ${m.label} is not loaded, and without a key pi cannot load it. Load it in Unsloth${instead}. /unsloth key lets pi do it.`, "warning");
+        return false;
+      }
       await freeOtherServers(ctx, PROVIDER, base);
       if (stale()) return false;
-      const loaded = models.filter((x) => x.loaded && !x.task);
-      await unloadRows(ctx, base, loaded.filter((x) => !sameBuild(x, m)));
+      if (access === "full") await unloadRows(ctx, base, loaded.filter((x) => !sameBuild(x, m)));
       if (stale()) return false;
       if (!loaded.some((x) => sameBuild(x, m))) await doLoad(ctx, base, m);
       return true;
@@ -311,7 +349,8 @@ export default function (pi: ExtensionAPI) {
 
   // Load in Studio when needed, then switch pi to it.
   async function useModel(ctx: any, base: string, m: StudioModel) {
-    if (!(await swapTo(ctx, base, m.id, ++swapState.seq))) return;
+    const access = await accessFor(ctx, base, m.id);
+    if (access === "none" || !(await swapTo(ctx, base, m.id, ++swapState.seq, access))) return;
     await rediscover(); // picks up the context Studio loaded it at
     const model = ctx.modelRegistry?.find(PROVIDER, m.id);
     if (!model) {
@@ -345,7 +384,8 @@ export default function (pi: ExtensionAPI) {
       await new Promise((r) => setTimeout(r, 800)); // only the model you stop on when cycling
       const base = configuredUrl();
       if (!base || seq !== swapState.seq) return;
-      if (await swapTo(ctx, base, id, seq)) await rediscover();
+      const access = await accessFor(ctx, base, id); // before anything is unloaded to make room
+      if (access !== "none" && (await swapTo(ctx, base, id, seq, access))) await rediscover();
     })()
       .catch((e: any) => {
         ctx.ui.setStatus("unsloth", undefined);
@@ -383,12 +423,14 @@ export default function (pi: ExtensionAPI) {
       const rest = parts.slice(1).join(" ");
       try {
         if (sub === "connect") {
-          const base = await ensureServer(ctx, rest || undefined);
-          if (base) {
-            const r = await rediscover();
-            const n = r?.found?.unsloth?.length;
-            ctx.ui.notify(`unsloth: connected to ${base}${n !== undefined ? ` — ${n} models in /model` : ""}`, "info");
-          }
+          const address = rest || (await findServer(ctx));
+          if (address) await connect(ctx, address);
+          return;
+        }
+        if (sub === "key") {
+          const address = configuredUrl();
+          if (address) await connect(ctx, address, "new-key");
+          else ctx.ui.notify("unsloth: no Unsloth Studio set up yet — /unsloth connect [address] asks for the key", "info");
           return;
         }
 
@@ -407,6 +449,7 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           if (sub === "use") return await useModel(ctx, base, m);
+          if (!(await mayLoad(ctx, base))) return;
           if (sub === "load") {
             if (m.loaded) return ctx.ui.notify(`unsloth: ${m.label} is already loaded`, "info");
             await doLoad(ctx, base, m);
@@ -419,7 +462,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (sub) {
-          ctx.ui.notify("usage: /unsloth [status | use [model] | load <model> | unload [model] | connect [address]]", "info");
+          ctx.ui.notify("usage: /unsloth [status | use [model] | load <model> | unload [model] | connect [address] | key]", "info");
           return;
         }
 
@@ -437,6 +480,7 @@ export default function (pi: ExtensionAPI) {
         const action = await ctx.ui.select(m.label, actions);
         if (!action || action === "Cancel") return;
         if (action.startsWith("Use")) return await useModel(ctx, base, m);
+        if (!(await mayLoad(ctx, base))) return;
         if (action.startsWith("Load")) {
           await doLoad(ctx, base, m);
           await rediscover();

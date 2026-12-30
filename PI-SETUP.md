@@ -219,7 +219,7 @@ source ~/.zshrc
 
 ## 4. Configure LM Studio as a provider
 
-> **Shortcut with PiForge:** once the PiForge extensions are installed, run `/llm setup` in pi instead of writing this file by hand. It finds the server (this PC, a LAN scan, or an address you type), discovers its models and writes the `lmstudio` provider into `models.json` for you; each model's context length is asked once, the first time you use it. `/llm reset` reruns it when the IP changes or something breaks. Models added to the server later: last row of `/model`, "⟳ Scan models on the configured LLM endpoint". Details: README → "Local LLM setup". The manual file below is what it generates.
+> **Shortcut with PiForge:** once the PiForge extensions are installed, run `/llm setup` in pi instead of writing this file by hand. It finds the server (this PC, a LAN scan, or an address you type), discovers its models and writes the `lmstudio` provider (or `unsloth`, for Unsloth Studio) into `models.json` for you; each model's context length is asked once, the first time you use it. `/llm reset` reruns it when the IP changes or something breaks. Models added to the server later: last row of `/model`, "⟳ Scan models on the configured LLM endpoint". Details: README → "Local LLM setup". The manual file below is what it generates.
 
 Pi reads custom providers from `~/.pi/agent/models.json`. Create it:
 

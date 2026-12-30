@@ -75,7 +75,7 @@ function readConfig(): PiforgeConfig {
 function writeConfig(config: PiforgeConfig) {
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
   const tmp = CONFIG_PATH + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n");
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 }); // it can hold an API key
   fs.renameSync(tmp, CONFIG_PATH);
 }
 

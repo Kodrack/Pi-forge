@@ -9,7 +9,8 @@
 //     "openai":   "http://192.168.1.60:8000",     any other OpenAI-compatible server (optional:
 //                                                 llama-server, vLLM, Ollama…) → provider "lan-openai"
 //     "unsloth":  "http://127.0.0.1:8888",        Unsloth Studio (desktop or `unsloth studio`) → provider "unsloth"
-//     "unslothApiKey": "sk-…",                    only for a Studio on ANOTHER machine (localhost needs no key)
+//     "unslothApiKey": "sk-unsloth-…",            asked by pi when Studio wants one (/unsloth key to replace it)
+//     "unslothKeyless": true,                     the user chose to go without a key: do not ask again
 //     "contexts": {                               filled by the first-use question, per machine
 //       "127.0.0.1:1234": { "qwen/qwen4-35b-a3b": 131072 }
 //     }
@@ -34,7 +35,7 @@
 //   /llm status                — addresses, reachability, models and their contexts
 //   /llm lmstudio <address>    — point at another LM Studio (e.g. 192.168.1.50 -> :1234)
 //   /llm openai <address>      — point at an OpenAI-compatible server (default port 8080)
-//   /llm unsloth <address>     — point at an Unsloth Studio (default port 8888)
+//   /llm unsloth <address>     — connect to an Unsloth Studio (default port 8888), same as /unsloth connect
 //   /llm refresh               — rediscover the models now
 //   /llm ctx <model> <tokens>  — change the saved context of a model on the current machine
 //
@@ -56,6 +57,7 @@ const PIFORGE_CONFIG = path.join(os.homedir(), ".pi", "piforge.json");
 const MODELS_JSON = path.join(os.homedir(), ".pi", "agent", "models.json");
 const MODELS_BACKUP = MODELS_JSON + ".bak-llm-setup";
 const DISCOVERY_TIMEOUT_MS = 3_000;
+const UNSLOTH_TIMEOUT_MS = 10_000; // Studio's first model list after it starts takes about 5 s
 const API_TIMEOUT_MS = 15_000;
 const LOAD_TIMEOUT_MS = 600_000;
 const VERIFY_POLL_MS = 3_000;
@@ -83,6 +85,7 @@ interface LlmConfig {
   openai?: string;
   unsloth?: string;
   unslothApiKey?: string;
+  unslothKeyless?: boolean;
   contexts?: Record<string, Record<string, number>>;
   // "provider/model" → the server it was last found on or used from (for /models)
   sources?: Record<string, ModelSource>;
@@ -121,6 +124,8 @@ function readJson(file: string): any {
   }
 }
 
+const OWNER_ONLY = { mode: 0o600 }; // both files can hold the Unsloth API key
+
 // Atomic write; returns false when the content is already identical (no write).
 function writeJson(file: string, data: unknown, backup?: string): boolean {
   const text = JSON.stringify(data, null, 2) + "\n";
@@ -129,10 +134,10 @@ function writeJson(file: string, data: unknown, backup?: string): boolean {
     old = fs.readFileSync(file, "utf-8");
   } catch {}
   if (old !== undefined && old.replace(/\r\n/g, "\n") === text) return false;
-  if (backup && old !== undefined) fs.writeFileSync(backup, old);
+  if (backup && old !== undefined) fs.writeFileSync(backup, old, OWNER_ONLY);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, text);
+  fs.writeFileSync(tmp, text, OWNER_ONLY);
   fs.renameSync(tmp, file);
   return true;
 }
@@ -247,7 +252,10 @@ let sourcesCache: Record<string, ModelSource> | undefined;
 async function getJson(url: string, timeoutMs: number, init?: RequestInit): Promise<any> {
   const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   const json: any = await res.json().catch(() => ({}));
-  if (!res.ok || json?.error) throw new Error(json?.error?.message ?? json?.error ?? `HTTP ${res.status}`);
+  if (!res.ok || json?.error) {
+    const message = json?.error?.message ?? json?.error ?? `HTTP ${res.status}`;
+    throw Object.assign(new Error(message), { status: res.status });
+  }
   return json;
 }
 
@@ -297,26 +305,37 @@ async function discoverOpenAI(base: string): Promise<ServerModel[]> {
 }
 
 // Unsloth Studio's /v1/models lists EVERY downloaded model ("loaded" marks the running
-// one, with its context). A model Studio loaded from another app's folder (LM Studio's)
-// is listed twice: once by its local path, once by its repo id. The path row is folded
-// into the repo row; a path with no repo twin stays, named after its last two folders.
+// one, with its context). A second row for the same model is folded into its repo row; a
+// local path with no repo twin stays, named after its last two folders.
 const isLocalPath = (id: string) => /^[a-z]:[\\/]/i.test(id) || id.startsWith("/");
 const pathTail = (id: string) => id.split(/[\\/]+/).filter(Boolean).slice(-2).join("/");
 
+// Studio lists the model it is running a second time: by its local path when it was loaded
+// from another app's folder, or by its bare name ("Qwen4-GGUF" next to "org/Qwen4-GGUF").
+// Returns the repo row that is the same model.
+function repoTwin(m: any, rows: any[]): any {
+  const isRepo = (r: any) => r !== m && r.id.includes("/") && !isLocalPath(r.id);
+  if (isLocalPath(m.id)) return rows.find((r) => isRepo(r) && r.id.toLowerCase() === pathTail(m.id).toLowerCase());
+  if (m.id.includes("/") || !m.loaded) return undefined;
+  return rows.find((r) => isRepo(r) && r.loaded && r.quant === m.quant && r.id.toLowerCase().endsWith(`/${m.id.toLowerCase()}`));
+}
+
 async function discoverUnsloth(base: string): Promise<ServerModel[]> {
-  const res = await getJson(`${base}/v1/models`, DISCOVERY_TIMEOUT_MS, { headers: unslothHeaders() });
+  // Studio off: fail here after the short timeout instead of waiting for the long one.
+  await getJson(`${base}/api/liveness`, DISCOVERY_TIMEOUT_MS);
+  const res = await getJson(`${base}/v1/models`, UNSLOTH_TIMEOUT_MS, { headers: unslothHeaders(base) });
   const rows: any[] = (res.data ?? []).filter((m: any) => m?.id && !/embed/i.test(m.id));
-  const byId = new Map(rows.filter((m) => !isLocalPath(m.id)).map((m) => [m.id.toLowerCase(), m]));
+  const twins = new Map(rows.map((m) => [m, repoTwin(m, rows)]));
   const out: ServerModel[] = [];
   for (const m of rows) {
-    const twin = isLocalPath(m.id) ? byId.get(pathTail(m.id).toLowerCase()) : undefined;
+    const twin = twins.get(m);
     if (!twin) continue;
     twin.context_length ??= m.context_length;
     twin.max_context_length ??= m.max_context_length;
     twin.loaded = twin.loaded || m.loaded;
   }
   for (const m of rows) {
-    if (isLocalPath(m.id) && byId.has(pathTail(m.id).toLowerCase())) continue;
+    if (twins.get(m)) continue;
     const label = isLocalPath(m.id) ? pathTail(m.id) : m.id;
     const loadedCtx = m.loaded && typeof m.context_length === "number" && m.context_length > 0 ? m.context_length : undefined;
     out.push({
@@ -334,29 +353,40 @@ async function discoverUnsloth(base: string): Promise<ServerModel[]> {
   return out;
 }
 
-// Localhost needs no key; a Studio on another machine wants its API key.
-function unslothHeaders(): Record<string, string> {
-  const key = process.env.UNSLOTH_API_KEY ?? readJson(PIFORGE_CONFIG)?.llm?.unslothApiKey;
-  return key ? { Authorization: `Bearer ${key}` } : {};
+const unslothKey = (): string | undefined => process.env.UNSLOTH_API_KEY ?? readJson(PIFORGE_CONFIG)?.llm?.unslothApiKey;
+const bearer = (key: string | undefined): Record<string, string> => (key ? { Authorization: `Bearer ${key}` } : {});
+
+// The saved key goes only to the saved Studio: a LAN scan also talks to unknown machines.
+function unslothHeaders(address: string): Record<string, string> {
+  const saved = readJson(PIFORGE_CONFIG)?.llm?.unsloth;
+  return saved && hostKey(saved) === hostKey(address) ? bearer(unslothKey()) : {};
+}
+
+async function isUnsloth(address: string, timeoutMs = DISCOVERY_TIMEOUT_MS): Promise<boolean> {
+  try {
+    const live = await getJson(`${address}/api/liveness`, timeoutMs);
+    return /unsloth/i.test(String(live?.service ?? ""));
+  } catch {
+    return false;
+  }
+}
+
+// The text next to an Unsloth server in the setup wizard.
+async function describeUnsloth(address: string): Promise<string> {
+  try {
+    const r = await getJson(`${address}/v1/models`, UNSLOTH_TIMEOUT_MS, { headers: unslothHeaders(address) });
+    const rows: any[] = r.data ?? [];
+    const loaded = rows.filter((m) => m.loaded).map((m) => (isLocalPath(m.id) ? pathTail(m.id) : m.id));
+    return loaded.length ? `loaded: ${[...new Set(loaded)].join(", ")}` : `${rows.length} models, none loaded`;
+  } catch (e: any) {
+    return e?.status === 401 ? "needs an API key (pick it and pi helps you)" : "model list not available right now";
+  }
 }
 
 // What answers on host:port? Unsloth Studio says so on /api/liveness; then LM Studio
 // (it also answers /v1/models), then any OpenAI server.
 async function identify(address: string): Promise<FoundServer | undefined> {
-  try {
-    const live = await getJson(`${address}/api/liveness`, 1500);
-    if (/unsloth/i.test(String(live?.service ?? ""))) {
-      let detail = "Unsloth Studio";
-      try {
-        const r = await getJson(`${address}/v1/models`, 1500, { headers: unslothHeaders() });
-        const loaded = (r.data ?? []).filter((m: any) => m.loaded).map((m: any) => (isLocalPath(m.id) ? pathTail(m.id) : m.id));
-        detail = loaded.length ? `loaded: ${[...new Set(loaded)].join(", ")}` : `${(r.data ?? []).length} models, none loaded`;
-      } catch (e: any) {
-        detail = `needs an API key (${e?.message ?? e})`;
-      }
-      return { kind: "unsloth", address, detail };
-    }
-  } catch {}
+  if (await isUnsloth(address, 1500)) return { kind: "unsloth", address, detail: await describeUnsloth(address) };
   try {
     const r = await getJson(`${address}/api/v1/models`, 1500);
     if (Array.isArray(r?.models)) {
@@ -582,7 +612,8 @@ async function refresh(pi: ExtensionAPI, writeFile: boolean): Promise<RefreshRes
         if (m.servedCtx) lastServedCtx.set(key, m.servedCtx);
       }
     } catch (e: any) {
-      errors[kind] = e?.name === "TimeoutError" ? "not reachable" : (e?.message ?? String(e));
+      if (kind === "unsloth" && e?.status === 401) errors[kind] = "needs an API key (type /unsloth key)";
+      else errors[kind] = e?.name === "TimeoutError" ? "not reachable" : (e?.message ?? String(e));
     }
   };
   await Promise.all([run("lmstudio", discoverLmStudio), run("openai", discoverOpenAI), run("unsloth", discoverUnsloth)]);
@@ -605,6 +636,166 @@ async function refresh(pi: ExtensionAPI, writeFile: boolean): Promise<RefreshRes
     recordSources(KINDS.flatMap((k) => (found[k] ?? []).map((m) => ({ key: `${PROVIDER[k]}/${m.id}`, url: llm[k]!, seen: true }))));
   }
   return { llm, found, errors, changed };
+}
+
+// ── connecting to Unsloth Studio, and its API key ──────────────────────────
+// Studio loads and unloads models only for a "Full access" key; its keyless mode covers just
+// chat and the model list. Nobody has to know where the key goes: pi tests it when
+// connecting and before it loads a model. With keyless access on, connecting just works; pi
+// asks when Studio refuses it, or when a model has to be loaded. The user then chooses: paste
+// a key, or go without one and load the models in Studio by hand.
+
+// full = pi may load and unload models, chat-only = it can use what Studio has loaded
+type UnslothAccess = "full" | "chat-only" | "none";
+
+type KeyCheck = "ok" | "refused" | "inference-only" | "offline";
+
+const KEY_PROBLEM: Record<Exclude<KeyCheck, "ok">, string> = {
+  refused: "Unsloth refused that key.",
+  "inference-only": 'That key is "Inference only": it cannot load models. Create one with "Full access".',
+  offline: "Unsloth stopped answering, so the key could not be tested.",
+};
+
+// Asks Studio to unload a model that does not exist. It checks the key first (401, or 403
+// for an "Inference only" key), then finds no such model: a real one is never touched.
+async function checkUnslothKey(address: string, key: string | undefined): Promise<KeyCheck> {
+  if (!(await isUnsloth(address))) return "offline";
+  try {
+    const res = await fetch(`${address}/models/unload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...bearer(key) },
+      body: JSON.stringify({ model: "pi-key-check/none" }),
+      signal: AbortSignal.timeout(UNSLOTH_TIMEOUT_MS),
+    });
+    if (res.status === 401) return "refused";
+    return res.status === 403 ? "inference-only" : "ok";
+  } catch {
+    return "offline";
+  }
+}
+
+// Studio's model list and its chat follow the same "Keyless API access" switch.
+async function keylessIsOn(address: string): Promise<boolean> {
+  return getJson(`${address}/v1/models`, UNSLOTH_TIMEOUT_MS).then(() => true, () => false);
+}
+
+const WITH_KEY = "Paste a key: pi loads and switches the models for you (recommended)";
+const WITHOUT_KEY = "No key: you load the model in Unsloth, pi only chats with it";
+const CHECK_AGAIN = "Done, check again";
+
+const keylessGuide = (address: string) =>
+  [
+    `To use Unsloth at ${hostKey(address)} without a key, turn it on there first:`,
+    "  Settings > Remote & LAN > Keyless API access",
+    "  (everyone on your network can then chat with your models)",
+  ].join("\n");
+
+const keyGuide = (address: string) =>
+  [
+    `Create an API key for Unsloth at ${hostKey(address)} (only once):`,
+    "  1. In Unsloth: Settings > API & Deploy > Access tokens",
+    '  2. Create one with "Full access" and copy it (Unsloth shows it only once)',
+    "  3. Paste it here",
+  ].join("\n");
+
+const notFoundGuide = (address: string) =>
+  [
+    `unsloth: no Unsloth Studio answers at ${hostKey(address)}. On that PC, check:`,
+    "  1. Unsloth is open",
+    "  2. Settings > Remote & LAN: press Start (if it is grey, set a Remote password first)",
+    `  3. the firewall lets port ${new URL(address).port} in`,
+  ].join("\n");
+
+// Asks until Studio accepts a key. Undefined = the user cancelled.
+async function askUnslothKey(ctx: any, address: string): Promise<string | undefined> {
+  let problem = "";
+  for (;;) {
+    const key = (await ctx.ui.input(problem + keyGuide(address), "sk-unsloth-…"))?.trim();
+    if (!key) return undefined;
+    const check = await checkUnslothKey(address, key);
+    if (check === "ok") return key;
+    problem = `${KEY_PROBLEM[check]}\n\n`;
+  }
+}
+
+// Asks how to use a Studio that refuses pi. "Without a key" waits until keyless access is on.
+async function chooseUnslothAccess(ctx: any, address: string): Promise<UnslothAccess> {
+  const title = `Unsloth at ${hostKey(address)} wants an API key before pi can load models. What do you prefer?`;
+  let choice = await ctx.ui.select(title, [WITH_KEY, WITHOUT_KEY]);
+  while (choice === WITHOUT_KEY || choice === CHECK_AGAIN) {
+    if (await keylessIsOn(address)) return saveUnslothAccess("chat-only");
+    choice = await ctx.ui.select(keylessGuide(address), [CHECK_AGAIN, WITH_KEY]);
+  }
+  const key = choice === WITH_KEY ? await askUnslothKey(ctx, address) : undefined;
+  return key ? saveUnslothAccess("full", key) : "none";
+}
+
+// A refused key is removed too: Studio rejects a wrong key even where no key would do.
+function saveUnslothAccess(access: UnslothAccess, key?: string): UnslothAccess {
+  loadLlmConfig();
+  updateLlmConfig((llm) => {
+    delete llm.unslothApiKey;
+    delete llm.unslothKeyless;
+    if (key) llm.unslothApiKey = key;
+    else llm.unslothKeyless = true;
+  });
+  return access;
+}
+
+// What pi may do on this Studio, asking the user when that is not enough. Also "full" when
+// Studio does not answer: the caller's own request reports that better.
+//   connect    — chatting is enough    load — pi has to load a model    new-key — /unsloth key
+type UnslothNeed = "connect" | "load" | "new-key";
+async function ensureUnslothAccess(ctx: any, address: string, need: UnslothNeed): Promise<UnslothAccess> {
+  if (need !== "new-key") {
+    const key = unslothKey();
+    const check = await checkUnslothKey(address, key);
+    if (check === "ok" || check === "offline") return "full";
+    // A saved key that stopped working is worth a question; having none is not.
+    const askedBefore = !!readJson(PIFORGE_CONFIG)?.llm?.unslothKeyless;
+    if (!key && (need === "connect" || askedBefore) && (await keylessIsOn(address))) return "chat-only";
+  }
+  if (!ctx.hasUI) return "none";
+  if (process.env.UNSLOTH_API_KEY) {
+    ctx.ui.notify("unsloth: the UNSLOTH_API_KEY variable is set and wins over a saved key — change or unset it", "error");
+    return "none";
+  }
+  if (need === "new-key") {
+    const key = await askUnslothKey(ctx, address);
+    if (key) saveUnslothAccess("full", key);
+    ctx.ui.notify(key ? "unsloth: the key works — saved on this machine" : "unsloth: cancelled — nothing changed", "info");
+    return key ? "full" : "none";
+  }
+  const access = await chooseUnslothAccess(ctx, address);
+  if (access === "full") ctx.ui.notify("unsloth: the key works — saved on this machine", "info");
+  if (access === "none") ctx.ui.notify(`unsloth: not set up — type /unsloth connect ${hostKey(address)} to try again`, "warning");
+  return access;
+}
+
+// Reachable → key or keyless → save the address → discover. Says "connected" only when all of it worked.
+async function connectUnsloth(pi: ExtensionAPI, ctx: any, input: string, need: UnslothNeed = "connect"): Promise<boolean> {
+  let address: string;
+  try {
+    address = normalizeAddress(input, DEFAULT_PORT.unsloth);
+  } catch {
+    ctx.ui.notify(`unsloth: "${input}" is not an address`, "error");
+    return false;
+  }
+  if (!(await isUnsloth(address))) {
+    ctx.ui.notify(notFoundGuide(address), "error");
+    return false;
+  }
+  const access = await ensureUnslothAccess(ctx, address, need);
+  if (access === "none") return false;
+  loadLlmConfig();
+  updateLlmConfig((llm) => {
+    llm.unsloth = address;
+  });
+  const { found, errors } = await refresh(pi, true);
+  const noKey = access === "chat-only" ? "\nNo key needed to chat with the model loaded in Unsloth. To let pi load and switch models too: /unsloth key" : "";
+  if (found.unsloth) ctx.ui.notify(`unsloth: connected to ${address} — ${found.unsloth.length} models in /model${noKey}`, "info");
+  else ctx.ui.notify(`unsloth: ${address} is saved, but its model list failed (${errors.unsloth}) — try /llm refresh`, "warning");
+  return true;
 }
 
 // ── first-use context question ─────────────────────────────────────────────
@@ -748,6 +939,7 @@ async function runSetup(pi: ExtensionAPI, ctx: any): Promise<boolean> {
     const s = left[rows.indexOf(choice)];
     picked[s.kind] = s.address;
   }
+  if (picked.unsloth && (await ensureUnslothAccess(ctx, picked.unsloth, "connect")) === "none") delete picked.unsloth;
   if (Object.keys(picked).length === 0) return false;
 
   loadLlmConfig();
@@ -865,14 +1057,9 @@ export default function (pi: ExtensionAPI) {
   // THE PICKER CALLS THIS WHEN IT OPENS; onChange REDRAWS IT ONCE THE SERVERS ANSWERED
   (globalThis as any).__piforgeLoadedRefresh = (onChange: () => void) =>
     refreshLoaded().then(onChange, () => {});
-  // HOOKS FOR /unsloth (unsloth-console.ts): POINT AT A STUDIO AND REDISCOVER ITS MODELS
-  (globalThis as any).__piforgeLlmSetAddress = (kind: Kind, address: string) => {
-    loadLlmConfig();
-    updateLlmConfig((llm) => {
-      llm[kind] = normalizeAddress(address, DEFAULT_PORT[kind]);
-    });
-    return refresh(pi, true);
-  };
+  // HOOKS FOR /unsloth (unsloth-console.ts): CONNECT TO A STUDIO, ASK WHAT PI MAY DO THERE, REDISCOVER ITS MODELS
+  (globalThis as any).__piforgeUnslothConnect = (ctx: any, address: string, need?: UnslothNeed) => connectUnsloth(pi, ctx, address, need);
+  (globalThis as any).__piforgeUnslothAccess = (ctx: any, address: string, need: UnslothNeed) => ensureUnslothAccess(ctx, address, need);
   (globalThis as any).__piforgeLlmRefresh = () => refresh(pi, true);
 
   pi.on("session_start", async (_event, ctx: any) => {
@@ -945,6 +1132,7 @@ export default function (pi: ExtensionAPI) {
         }
         if (sub === "lmstudio" || sub === "openai" || sub === "unsloth") {
           if (!parts[1]) return ctx.ui.notify(`usage: /llm ${sub} <address>  (e.g. 192.168.1.50)`, "info");
+          if (sub === "unsloth") return void (await connectUnsloth(pi, ctx, parts[1]));
           return await setAddress(ctx, sub, parts[1]);
         }
         if (sub === "refresh" || sub === "status") {

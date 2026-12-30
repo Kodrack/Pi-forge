@@ -114,8 +114,8 @@ Output structure:
 
 Local models don't have current knowledge. `web-search` lets Pi search the web without polluting the main context with raw HTML:
 
-1. Searches DuckDuckGo for the query
-2. Fetches top 5 result pages in parallel
+1. Searches your own SearXNG for the query (free, no API key; runs in Docker on port 8960, `/searxng up` starts it, `SEARXNG_URL` points to another one)
+2. Fetches the top 3 result pages in parallel
 3. Extracts readable content (strips nav, ads, scripts)
 4. Spawns isolated sub-pi (`--no-session --no-extensions --no-tools --thinking off --offline`) to synthesize
 5. Returns only the synthesis to main context
@@ -231,13 +231,19 @@ The trigger is the bare `è` key (intercepted via a custom editor component — 
 | Extension | What it does | Default |
 |---|---|---|
 | `lmstudio-console.ts` | `/lmstudio` — interactive console over LM Studio's management REST API: pick a model from the server's list (load state, quant, context shown), then load / unload / swap / reload at a different context length. Works against remote instances — the base URL comes from the `lmstudio` provider in `~/.pi/agent/models.json` (override with `LMSTUDIO_URL`). Selecting an lmstudio model in `/model` unloads the others first, **including Unsloth Studio's on the same machine**: one model in VRAM at a time. If the old model cannot be unloaded, the new one is not loaded and pi says so | on |
-| `unsloth-console.ts` | `/unsloth` — Unsloth Studio console: finds Studio on this PC (port from its pid file, else 8888+), adds it as provider `unsloth` via llm-setup, then pick a model to use in pi / load / unload. Studio picks the context from its own launch settings. Selecting an unsloth model in `/model` loads it, after unloading whatever else is loaded in Studio **or in LM Studio on the same machine** (see below). A remote Studio needs LAN access on and `llm.unslothApiKey` | on |
+| `unsloth-console.ts` | `/unsloth` — Unsloth Studio console: finds Studio on this PC (port from its pid file, else 8888+), adds it as provider `unsloth` via llm-setup, then pick a model to use in pi / load / unload. Studio picks the context from its own launch settings. Selecting an unsloth model in `/model` loads it, after unloading whatever else is loaded in Studio **or in LM Studio on the same machine** (see below). Asks for Studio's API key when it needs one (`/unsloth key` replaces it), see [Using Unsloth Studio](#using-unsloth-studio) | on |
 
 ```
 /lmstudio                     # interactive: select model → load / unload / swap
 /lmstudio status              # print model states, no dialogs
 /lmstudio load <id> [ctx]     # load, optionally at a context length
 /lmstudio unload <id|all>     # unload one model, or everything loaded
+
+/unsloth                      # interactive: select model → use in pi / load / unload
+/unsloth status               # Studio's address and its models, no dialogs
+/unsloth use|load|unload <m>  # use a model in pi (loads it first), or only load / unload it
+/unsloth connect [address]    # point pi at a Studio (no address = find it on this PC)
+/unsloth key                  # add or replace the API key
 ```
 
 Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for actions — the same API surface LM Studio's own UI uses, so per-model settings configured there still apply to anything the request doesn't specify. "Swap" unloads whatever is currently loaded before loading the target, since two big models rarely fit in VRAM together. Load requests allow up to 10 minutes (a cold 27B takes a while); the footer shows `loading <model>…` while it runs.
@@ -246,7 +252,7 @@ Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for ac
 
 | Extension | What it does | Default |
 |---|---|---|
-| `llm-setup.ts` | `/llm` — one place for WHERE Pi's local models live: the `llm` section of `~/.pi/piforge.json` holds the LM Studio and (optional) generic OpenAI-compatible server addresses, set by the `/llm setup` wizard (this PC / LAN scan / typed address) and rerun with `/llm reset`. At session start the LM Studio models are discovered (`/api/v1/models`: vision and reasoning from the server, embeddings skipped) and written into the `lmstudio` provider of `~/.pi/agent/models.json` (backup in `models.json.bak-llm-setup`), so `/model` and `/lmstudio` work as before. The first time a model is used on a machine Pi asks its context length once and saves it per machine. Pi's own `/model` picker (patched, see below) shows next to each model the server it comes from, its context and when it was last seen/used (`was on …` if it moved), and gets a last row **⟳ Scan models on the configured LLM endpoint** that adds the server's new models with the saved contexts — no restart, no `/llm refresh` | on |
+| `llm-setup.ts` | `/llm` — one place for WHERE Pi's local models live: the `llm` section of `~/.pi/piforge.json` holds the addresses of LM Studio, Unsloth Studio and (optional) a generic OpenAI-compatible server, set by the `/llm setup` wizard (this PC / LAN scan / typed address) and rerun with `/llm reset`. At session start the LM Studio models are discovered (`/api/v1/models`: vision and reasoning from the server, embeddings skipped) and written into the `lmstudio` provider of `~/.pi/agent/models.json` (backup in `models.json.bak-llm-setup`), so `/model` and `/lmstudio` work as before. The first time a model is used on a machine Pi asks its context length once and saves it per machine. Pi's own `/model` picker (patched, see below) shows next to each model the server it comes from, its context and when it was last seen/used (`was on …` if it moved), and gets a last row **⟳ Scan models on the configured LLM endpoint** that adds the server's new models with the saved contexts — no restart, no `/llm refresh` | on |
 
 ```
 /llm                          # menu: setup, reset, change a model's context
@@ -255,6 +261,7 @@ Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for ac
 /llm scan                     # list the model servers on this PC and the LAN
 /llm status                   # addresses, reachability, models and their saved contexts
 /llm lmstudio 192.168.1.50    # point at another LM Studio (port 1234 added, localhost → 127.0.0.1)
+/llm unsloth 192.168.1.50     # connect to an Unsloth Studio (port 8888 added), same as /unsloth connect
 /llm openai 192.168.1.60:8000 # any other OpenAI-compatible server → provider "lan-openai"
 /llm refresh                  # rediscover the models now
 /llm ctx <model> <tokens>     # change a saved context (applies on the next load)
@@ -264,12 +271,14 @@ Uses `GET /api/v0/models` for state and `POST /api/v1/models/load|unload` for ac
 ```json
 "llm": {
   "lmstudio": "http://127.0.0.1:1234",
+  "unsloth": "http://192.168.1.50:8888",
+  "unslothApiKey": "sk-unsloth-…",
   "openai": "http://192.168.1.60:8000",
   "contexts": { "127.0.0.1:1234": { "qwen/qwen4-35b-a3b": 131072 } }
 }
 ```
 
-**Setup wizard.** The scan tries ports 1234 (LM Studio), 8080 (llama-server), 8000 (vLLM) and 11434 (Ollama) on this PC and on the /24 of each real network card (VPN, WSL and Hyper-V adapters are skipped) — about 3 s. Each server found is labelled (LM Studio / OpenAI API) with its models; pick one per kind, then Done. A typed address without a port is tried on all those ports. Cancelling keeps the previous setup.
+**Setup wizard.** The scan tries ports 1234 (LM Studio), 8080 (llama-server), 8000 (vLLM), 11434 (Ollama) and 8888 / 8889 (Unsloth Studio) on this PC and on the /24 of each real network card (VPN, WSL and Hyper-V adapters are skipped) — about 3 s. Each server found is labelled (LM Studio / Unsloth / OpenAI API) with its models; pick one per kind, then Done. If the Unsloth you pick wants an API key, pi helps you create it or go without (see [Using Unsloth Studio](#using-unsloth-studio)); a saved key is never sent to other machines during a scan. A typed address without a port is tried on all those ports. Cancelling keeps the previous setup.
 
 On first run the section is created from the current `models.json` (addresses and the contexts already there), so nothing changes until you change it; with no local server configured at all, the wizard starts by itself. Server unreachable → the last known models are kept and the warning points to `/llm setup`. Contexts are saved per machine, so a new address asks again. A generic OpenAI server that reports its context (vLLM, llama-server) is not asked. Background pi runs (research, distill…) never get asked: they use the saved context or 32k.
 
@@ -556,8 +565,8 @@ bash install.sh
 ```
 
 Then:
-1. Start LM Studio, load your model, start the server on `:1234`
-2. Edit `~/.pi/agent/models.json` — set the model `id` to match your LM Studio model
+1. Start your model server: LM Studio (load your model, start the server on `:1234`) or Unsloth Studio (see [Using Unsloth Studio](#using-unsloth-studio))
+2. Run `pi` and type `/llm setup` — it finds the server on this PC or your network and lists its models in `/model` (or write `~/.pi/agent/models.json` by hand)
 3. The workflow contract is installed globally (`~/.pi/agent/AGENTS.md`) — optionally add a project-local `AGENTS.md` containing ONLY project-specific rules
 4. Run `pi` from your project directory
 
@@ -603,6 +612,36 @@ Except for `update`, every one of these writes `~/.pi/piforge.json` and nothing 
 
 Models and the LM Studio host are machine-local too, but they belong to Pi itself: `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` (`install.sh` asks before overwriting those).
 
+### Using Unsloth Studio
+
+**On the same PC as pi:** start Unsloth and type `/unsloth`. Pi finds it by itself.
+
+**On another PC**, once, in Unsloth on that PC:
+
+1. **Settings > Remote & LAN**: press **Start** next to Local network. If it is grey, set a **Remote password** on the same page first. Turn on **Start automatically** so it is back after a restart.
+2. If that PC's firewall blocks port 8888, allow it for your home network. On Windows, in PowerShell as administrator:
+   ```
+   New-NetFirewallRule -DisplayName "Unsloth Studio" -Direction Inbound -Protocol TCP -LocalPort 8888 -RemoteAddress LocalSubnet -Action Allow
+   ```
+
+Then in pi, `/llm setup` > *Scan the local network* finds it, or type `/unsloth connect <that PC's IP>`.
+
+**With or without a key.** If keyless access is on in Unsloth, pi connects without asking anything. When Unsloth wants a key, or you pick a model that pi would have to load, pi asks what you prefer:
+
+| | With a key (recommended) | Without a key |
+|---|---|---|
+| Set up in Unsloth | create a **Full access** key, once | **Settings > Remote & LAN > Keyless API access** on |
+| Pick a model in `/model` | pi loads it, and unloads the previous one | works only for the model you loaded in Unsloth yourself |
+| Who can chat with your models | whoever has the key | everyone on your network |
+
+You don't have to put the key anywhere yourself: pi shows where to create it, tests what you paste and saves it. An "Inference only" key is not enough, it cannot load models.
+
+- It is saved on this machine only: `llm.unslothApiKey` in `~/.pi/piforge.json`, plus pi's own `~/.pi/agent/models.json`. Never in the repo.
+- `/unsloth key` replaces it, or adds one if you started without. The `UNSLOTH_API_KEY` variable wins over the saved one.
+- Keep it private: with a Full access key anyone on your network can run code on that PC.
+
+**Ports.** Unsloth keeps its default, 8888 (it takes the next free one up to 8908 when that is busy). PiForge's SearXNG runs on 8960 to stay out of its way; a SearXNG container from an older version moves there the next time pi starts it (`/searxng up` does it right away).
+
 ### Updating PiForge
 
 From inside pi: **`/piforge update`**. It fast-forwards the repo, re-runs the installer this machine was set up with (`dev-link.sh` or `install.sh --update`, which asks nothing), removes extensions the repo no longer has, and reloads. If your local edits or commits are in the way it stops and changes nothing. New extensions that ship off by default start off.
@@ -626,7 +665,7 @@ Then `/reload` (or restart `pi`). What an update touches, and what it never does
 ## Requirements
 
 - [Pi coding agent](https://github.com/mariozechner/pi-coding-agent) — `npm install -g @mariozechner/pi-coding-agent`
-- [LM Studio](https://lmstudio.ai) with a model loaded and server running on `:1234`
+- A local model server: [LM Studio](https://lmstudio.ai) with its server running on `:1234`, or [Unsloth Studio](https://unsloth.ai/docs/new/studio) on `:8888`
 - Node.js ≥ 20
 - Python 3 — only for `/pipeline` (the engine uses the standard library only)
 
@@ -750,8 +789,8 @@ piforge/
 │   ├── hints.ts                       ← fixed command-hint line under the prompt box
 │   ├── pipeline.ts                    ← /pipeline: run step-by-step pipelines in the background + live board
 │   ├── lmstudio-console.ts            ← /lmstudio: list/load/unload models on the LM Studio server
-│   ├── unsloth-console.ts             ← /unsloth: pick/load/unload models on Unsloth Studio
-│   ├── llm-setup.ts                   ← /llm: LM Studio / OpenAI server address, model discovery, context per model
+│   ├── unsloth-console.ts             ← /unsloth: connect (key or keyless), pick/load/unload models on Unsloth Studio
+│   ├── llm-setup.ts                   ← /llm: LM Studio / Unsloth / OpenAI server address, model discovery, context per model
 │   ├── web-look.ts                    ← look_at_page tool + /look: headless screenshot, console errors, failed requests
 │   └── queue.ts                       ← /q "message" — post-completion task queue
 ├── knowledge/                          ← copy to your project's knowledge/ folder
